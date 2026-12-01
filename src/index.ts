@@ -101,6 +101,7 @@ export function apply(ctx: PluginContext, config: Config): void {
     workspaceId,
     host,
     broker,
+    defaultPermission: config.defaultPermission,
     defaultWaitSeconds: config.defaultWaitSeconds,
     maxWaitSeconds: config.maxWaitSeconds,
     log: message => log(`[${workspaceId.slice(0, 8)}] ${message}`),

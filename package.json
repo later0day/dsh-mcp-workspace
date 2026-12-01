@@ -1,8 +1,7 @@
 {
   "name": "dsh-mcp-workspace",
   "description": "Expose each DSH Workspace as an MCP (Streamable HTTP) endpoint so external MCP clients can create, prompt and read that workspace's sessions",
-  "version": "0.3.0",
-  "private": true,
+  "version": "0.3.1",
   "type": "module",
   "main": "lib/index.js",
   "exports": {
@@ -26,10 +25,18 @@
   },
   "scripts": {
     "build": "tsdown",
+    "prepack": "pnpm build",
     "typecheck": "tsc --noEmit",
     "test": "vitest run"
   },
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/later0day/dsh-mcp-workspace.git"
+  },
+  "homepage": "https://github.com/later0day/dsh-mcp-workspace#readme",
+  "bugs": "https://github.com/later0day/dsh-mcp-workspace/issues",
+  "keywords": ["dsh", "deepseek-harness", "mcp", "workspace", "agent"],
   "peerDependencies": {
     "@deepseek-ai/cordis": "^4.2.0-alpha.1"
   },

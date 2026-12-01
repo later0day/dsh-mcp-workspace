@@ -8,6 +8,31 @@ A pure DSH plugin: one prefix route on the existing web server, prepended
 listeners on the approval / user-question waterfalls, and in-process calls to
 host services. No harness source changes.
 
+## Install from the public repository
+
+In **DSH → Plugins → Add plugin**, use the exact public Git release:
+
+```text
+github:later0day/dsh-mcp-workspace#v0.3.1
+```
+
+Equivalent profile dependency:
+
+```json
+{
+  "dependencies": {
+    "dsh-mcp-workspace": "github:later0day/dsh-mcp-workspace#v0.3.1"
+  }
+}
+```
+
+The repository commits its built `lib/index.js`, so Git installation needs no
+local compiler or build-script approval. The package's `dsh.bundle.patch`
+automatically adds the `mcp-workspace` row. Configure that row in the profile's
+`cordis.patch.yml` as shown below, then restart/reload the profile.
+
+Source and releases: <https://github.com/later0day/dsh-mcp-workspace>.
+
 ## Endpoints
 
 ```

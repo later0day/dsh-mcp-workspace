@@ -1,7 +1,7 @@
 {
   "name": "dsh-mcp-workspace",
   "description": "Expose each DSH Workspace as an MCP (Streamable HTTP) endpoint so external MCP clients can create, prompt and read that workspace's sessions",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "type": "module",
   "main": "lib/index.js",
   "exports": {
@@ -16,7 +16,8 @@
     "lib/index.js",
     "src",
     "cordis.patch.yml",
-    "README.md"
+    "README.md",
+    "README.zh-CN.md"
   ],
   "dsh": {
     "bundle": {

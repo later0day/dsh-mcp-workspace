@@ -8,7 +8,7 @@
 
 import type {
   AgentLike, AgentPresetsLike, CommandsLike, GoalsLike, LlmLike, ModelSelection, PermissionPresetsLike,
-  SessionControllerLike, WorkspaceLike, WorkspaceRegistryLike,
+  SessionControllerLike, WorkspaceControllerLike, WorkspaceLike, WorkspaceRegistryLike,
 } from './types.ts'
 
 /** A user-facing refusal (scope, missing service, bad argument). */
@@ -34,6 +34,7 @@ export class Host {
     return service
   }
 
+  get workspaceController(): WorkspaceControllerLike { return this.optional('workspaceController', 'project rename') }
   get agentPresets(): AgentPresetsLike { return this.optional('agentPresets', 'agent modes') }
   get permissionPresets(): PermissionPresetsLike { return this.optional('permissionPresets', 'permission presets') }
   get goals(): GoalsLike { return this.optional('goals', 'goal mode') }

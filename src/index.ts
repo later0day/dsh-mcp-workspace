@@ -15,6 +15,7 @@
 
 import { createHash, timingSafeEqual } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import { dirname, join } from 'node:path'
 import { createMcpHandler } from '@modelcontextprotocol/server'
 import { toNodeHandler, type NodeIncomingMessageLike } from '@modelcontextprotocol/node'
 import { createAdminServer } from './admin.ts'
@@ -71,8 +72,13 @@ export function apply(ctx: PluginContext, config: Config): void {
   const log = (message: string): void => { logger ? logger.info(message) : console.log(`[mcp-workspace] ${message}`) }
   const prefix = config.pathPrefix.replace(/\/+$/, '')
   const host = new Host(ctx)
-  const store = new TokenStore(config.tokenStorePath ?? defaultStorePath())
-  const broker = new InteractionBroker(config.interactionFallbackSeconds, message => log(`[interaction] ${message}`))
+  const storePath = config.tokenStorePath ?? defaultStorePath()
+  const store = new TokenStore(storePath)
+  const broker = new InteractionBroker(
+    config.interactionFallbackSeconds,
+    message => log(`[interaction] ${message}`),
+    join(dirname(storePath), 'driven-sessions.json'),
+  )
   broker.attach(ctx)
 
   // A configured endpoint may name a Workspace by id or path; resolve on use so
@@ -97,15 +103,16 @@ export function apply(ctx: PluginContext, config: Config): void {
     }
     return handler
   }
-  const projectHandler = (workspaceId: string): NodeHandler => nodeHandler(workspaceId, () => createWorkspaceServer({
+  const projectDeps = (workspaceId: string) => ({
     workspaceId,
     host,
     broker,
     defaultPermission: config.defaultPermission,
     defaultWaitSeconds: config.defaultWaitSeconds,
     maxWaitSeconds: config.maxWaitSeconds,
-    log: message => log(`[${workspaceId.slice(0, 8)}] ${message}`),
-  }))
+    log: (message: string) => log(`[${workspaceId.slice(0, 8)}] ${message}`),
+  })
+  const projectHandler = (workspaceId: string): NodeHandler => nodeHandler(workspaceId, () => createWorkspaceServer(projectDeps(workspaceId)))
 
   ctx.effect(() => ctx.webServer.register({
     kind: 'prefix',
@@ -126,6 +133,7 @@ export function apply(ctx: PluginContext, config: Config): void {
           store,
           projectRoots: config.projectRoots,
           endpointBase: workspaceId => `${origin.replace(/\/+$/, '')}${prefix}/${workspaceId}`,
+          projectDeps,
           log: message => log(`[admin] ${message}`),
         }))(req, res)
         return

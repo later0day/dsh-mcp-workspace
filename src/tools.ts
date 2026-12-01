@@ -20,7 +20,8 @@ import { McpServer, type CallToolResult } from '@modelcontextprotocol/server'
 import { z } from 'zod'
 import { Host, ToolError } from './host.ts'
 import type { InteractionBroker } from './interaction.ts'
-import { finalAnswerOf, transcriptOf, turnsOf } from './transcript.ts'
+import { listFiles, readFile } from './files.ts'
+import { currentActivityOf, finalAnswerOf, transcriptOf, turnsOf } from './transcript.ts'
 import type { GoalRef, ModelSelection, SessionProjectionValues, SessionState } from './types.ts'
 
 /** What one project server needs. */
@@ -67,11 +68,43 @@ function statusOf(reason: 'idle' | 'input-required' | 'timeout'): string {
   return reason === 'idle' ? 'completed' : reason === 'timeout' ? 'running' : 'input-required'
 }
 
+/** Tool registration target: an McpServer, or the platform endpoint's projectId-routing wrapper. */
+export type RegisterTool = (
+  name: string,
+  config: { description: string; inputSchema: z.ZodObject<z.ZodRawShape> },
+  handler: (args: any) => Promise<CallToolResult>,
+) => void
+
+/** Usage guidance shared by the project and platform endpoints. */
+export const SESSION_GUIDE = [
+  'Each session is a long-lived DSH coding-agent conversation running in its project directory.',
+  'Typical flow: send_message (optionally with mode/permission/model for a new session) → read the answer;',
+  'a wait returns status "running" when the task outlasts it — keep calling wait_for_result (each call waits up to ~45s) or poll get_status / get_latest_result.',
+  'status "input-required" means the agent waits for you: answer interactions with answer_approval / answer_question.',
+  'Use delivery:"steer" to redirect a running task; cancel to stop it.',
+  'goal sets an autonomous multi-round objective; run_command runs DSH slash commands such as /compact or /plan <task>.',
+].join(' ')
+
 /**
  * Build the MCP server for one project.
  * @param deps - host adapter and the Workspace this endpoint is bound to.
  */
 export function createWorkspaceServer(deps: WorkspaceToolDeps): McpServer {
+  const ws = deps.host.workspace(deps.workspaceId)
+  const server = new McpServer(
+    { name: `dsh-project-${ws.title}`, version: '0.3.0' },
+    { capabilities: { tools: {} }, instructions: `This MCP server is the DSH project "${ws.title}" (directory ${ws.path}). ${SESSION_GUIDE}` },
+  )
+  defineProjectTools(deps, (name, config, handler) => { server.registerTool(name, config, handler) })
+  return server
+}
+
+/**
+ * Register the project tools for one Workspace.
+ * @param deps - host adapter and the Workspace the tools act on.
+ * @param register - where each tool goes.
+ */
+export function defineProjectTools(deps: WorkspaceToolDeps, register: RegisterTool): void {
   const { host, workspaceId } = deps
   const owned = (sessionId: string): string => host.owned(workspaceId, sessionId)
   const tool = <T>(name: string, run: (args: T) => Promise<unknown>) => toolBody(name, deps.log, run)
@@ -105,7 +138,44 @@ export function createWorkspaceServer(deps: WorkspaceToolDeps): McpServer {
     return { sessionId, mode: agentPreset ?? null, permission: options.permission ?? deps.defaultPermission }
   }
 
+  /** Whether the session's goal will get another automatic round. */
+  const goalArmed = async (sessionId: string): Promise<boolean> => {
+    try {
+      const goal = host.goals.get(await host.agent(sessionId)) as { phase?: string; activation?: string } | undefined
+      return goal?.phase === 'active' && goal.activation === 'armed'
+    } catch {
+      return false
+    }
+  }
+
+  /** Poll until the session starts running (true) or `ms` pass (false). */
+  const startsRunning = async (sessionId: string, ms: number): Promise<boolean> => {
+    const until = Date.now() + ms
+    while (Date.now() < until) {
+      if ((await host.sessions.state({ sessionId }, timeout(30))).running) return true
+      await new Promise(resolve => setTimeout(resolve, 500))
+    }
+    return false
+  }
+
+  /**
+   * Wait for the session to settle. An armed goal is driven by the host in
+   * further rounds that start asynchronously after each idle edge, so an idle
+   * session with an armed goal is not finished: keep waiting for the next round.
+   */
   const waitFor = async (sessionId: string, afterSeq: number | undefined, seconds: number) => {
+    const deadline = Date.now() + seconds * 1000
+    for (;;) {
+      const remaining = Math.max(1, Math.round((deadline - Date.now()) / 1000))
+      const result = await waitOnce(sessionId, afterSeq, remaining)
+      if (result.status === 'running' || result.status === 'input-required') return result
+      if (!(await goalArmed(sessionId))) return result
+      if (Date.now() > deadline - 3000) return { ...result, status: 'running', goal: 'continuing' }
+      if (!(await startsRunning(sessionId, 8000))) return result
+    }
+  }
+
+  const waitOnce = async (sessionId: string, afterSeq: number | undefined, seconds: number) => {
     // The host wait cannot see requests this plugin parks for the MCP client,
     // so race it against the broker and stop as soon as one appears.
     const parked = new AbortController()
@@ -155,24 +225,9 @@ export function createWorkspaceServer(deps: WorkspaceToolDeps): McpServer {
     queue: (state.queue ?? []).map(item => ({ id: item.id, placement: item.placement, text: transcriptText(item.content) })),
   })
 
-  const ws = host.workspace(workspaceId)
-  const server = new McpServer(
-    { name: `dsh-project-${ws.title}`, version: '0.2.0' },
-    {
-      capabilities: { tools: {} },
-      instructions: [
-        `This MCP server is the DSH project "${ws.title}" (directory ${ws.path}).`,
-        'Each session is a long-lived DSH coding-agent conversation running in that directory.',
-        'Typical flow: send_message (optionally with mode/permission/model for a new session) → read the answer;',
-        'a wait returns status "running" when the task outlasts it — keep calling wait_for_result (each call waits up to ~45s) or poll get_status / get_latest_result.',
-        'Use delivery:"steer" to redirect a running task; cancel to stop it.',
-        'goal sets an autonomous multi-round objective; run_command runs DSH slash commands such as /compact.',
-      ].join(' '),
-    },
-  )
 
   // ── discovery ─────────────────────────────────────────────────────────────
-  server.registerTool('project_info', {
+  register('project_info', {
     description: 'Describe this project: id, title, directory, session counts, and the available agent modes, permission presets and default model.',
     inputSchema: z.object({}),
   }, tool('project_info', async () => {
@@ -188,13 +243,14 @@ export function createWorkspaceServer(deps: WorkspaceToolDeps): McpServer {
       sessions: current.sessionIds.filter(id => !archived.has(id)).length,
       archivedSessions: current.sessionIds.filter(id => archived.has(id)).length,
       modes: modes.presets.map(preset => ({ id: preset.id, default: preset.isDefault })),
+      modeNote: 'mode = agent preset, chosen when a session is created. Plan mode and goal mode are not presets: enter plan mode with run_command "/plan <task>", goal mode with the goal tool.',
       permissions: permissions?.options.map(option => option.value) ?? [],
       defaultPermission: deps.defaultPermission,
       defaultModel: catalog.default,
     }
   }))
 
-  server.registerTool('list_models', {
+  register('list_models', {
     description: 'List models available for sessions (provider id, model id, reasoning efforts).',
     inputSchema: z.object({}),
   }, tool('list_models', async () => {
@@ -209,7 +265,7 @@ export function createWorkspaceServer(deps: WorkspaceToolDeps): McpServer {
     }
   }))
 
-  server.registerTool('list_sessions', {
+  register('list_sessions', {
     description: 'List this project\'s sessions, most recently active first. With query, full-text search within the project.',
     inputSchema: z.object({
       limit: z.number().int().min(1).max(200).optional(),
@@ -261,13 +317,33 @@ export function createWorkspaceServer(deps: WorkspaceToolDeps): McpServer {
     }
   }))
 
+  register('list_files', {
+    description: 'List files of this project directory (read-only; .git / node_modules and similar are listed but not descended).',
+    inputSchema: z.object({
+      path: z.string().optional().describe('directory relative to the project root; default "."'),
+      depth: z.number().int().min(1).max(6).optional().describe('recursion depth, default 2'),
+      limit: z.number().int().min(1).max(2000).optional(),
+    }),
+  }, tool('list_files', async (args: { path?: string; depth?: number; limit?: number }) =>
+    ({ root: host.workspace(workspaceId).path, ...(await listFiles(host.workspace(workspaceId).path, args.path ?? '.', args.depth ?? 2, args.limit ?? 500)) })))
+
+  register('read_file', {
+    description: 'Read a text file of this project by line range (read-only). Use offset to continue when hasMore is true.',
+    inputSchema: z.object({
+      path: z.string().describe('file path relative to the project root'),
+      offset: z.number().int().min(0).optional().describe('0-based first line'),
+      maxLines: z.number().int().min(1).max(5000).optional().describe('default 400'),
+    }),
+  }, tool('read_file', async (args: { path: string; offset?: number; maxLines?: number }) =>
+    readFile(host.workspace(workspaceId).path, args.path, args.offset ?? 0, args.maxLines ?? 400, 1024 * 1024)))
+
   // ── session lifecycle ─────────────────────────────────────────────────────
-  server.registerTool('create_session', {
+  register('create_session', {
     description: 'Start a new, empty session in this project, optionally choosing its agent mode, permission preset, model and title.',
     inputSchema: z.object(sessionOptionsShape),
   }, tool('create_session', async (options: { mode?: string; permission?: string; model?: ModelSelection; title?: string }) => createSession(options)))
 
-  server.registerTool('update_session', {
+  register('update_session', {
     description: 'Change an existing session\'s permission preset, model or title. (Agent mode cannot change after the first message.)',
     inputSchema: z.object({ sessionId: z.string(), permission: z.string().optional(), model: modelSchema.optional(), title: z.string().min(1).max(120).optional() }),
   }, tool('update_session', async (args: { sessionId: string; permission?: string; model?: ModelSelection; title?: string }) => {
@@ -275,7 +351,7 @@ export function createWorkspaceServer(deps: WorkspaceToolDeps): McpServer {
     return { sessionId: args.sessionId, updated: Object.keys(args).filter(key => key !== 'sessionId') }
   }))
 
-  server.registerTool('fork_session', {
+  register('fork_session', {
     description: 'Copy a session\'s conversation (up to the latest completed turn, or atSeq) into a new session in this project.',
     inputSchema: z.object({ sessionId: z.string(), atSeq: z.number().int().min(0).optional() }),
   }, tool('fork_session', async ({ sessionId, atSeq }: { sessionId: string; atSeq?: number }) => {
@@ -284,7 +360,7 @@ export function createWorkspaceServer(deps: WorkspaceToolDeps): McpServer {
     return { sessionId: forked.sessionId, forkedFrom: sessionId }
   }))
 
-  server.registerTool('archive_session', {
+  register('archive_session', {
     description: 'Archive (hide) or unarchive a session of this project. Archiving a running session stops it first.',
     inputSchema: z.object({ sessionId: z.string(), archived: z.boolean().optional() }),
   }, tool('archive_session', async ({ sessionId, archived }: { sessionId: string; archived?: boolean }) => {
@@ -295,10 +371,12 @@ export function createWorkspaceServer(deps: WorkspaceToolDeps): McpServer {
   }))
 
   // ── conversation ──────────────────────────────────────────────────────────
-  server.registerTool('send_message', {
+  register('send_message', {
     description: 'Send a message to a session (omit sessionId to start a new one, optionally with mode/permission/model/title) '
       + 'and by default wait for the agent to finish, returning its final answer. delivery "queue" (default) runs it as the '
-      + 'next turn; "steer" injects it into the turn that is running now. status: completed | running (wait ended first; '
+      + 'next turn; "steer" injects it into the turn that is running now — it takes effect at the agent\'s next step, and in '
+      + 'mode "ptc" one run_code step may bundle many tool calls, so for long work you may need to steer early, use mode '
+      + '"standard" (one tool per step) or cancel. status: completed | running (wait ended first; '
       + 'call wait_for_result again) | input-required (the agent waits for an approval or an answer) | the turn\'s other end '
       + 'reason (aborted, error, max-tokens …).',
     inputSchema: z.object({
@@ -335,15 +413,16 @@ export function createWorkspaceServer(deps: WorkspaceToolDeps): McpServer {
     return await waitFor(sessionId, before.cursor, waitSeconds(args.waitSeconds))
   }))
 
-  server.registerTool('wait_for_result', {
-    description: 'Wait until a session finishes its current work (or needs input, or the wait ends) and return the latest answer. '
-      + 'Pass afterSeq (the cursor returned by send_message) to only collect answers produced after it.',
+  register('wait_for_result', {
+    description: 'Wait until a session finishes its current work (or needs input, or the wait ends). answer is the latest assistant '
+      + 'answer in the window; pass afterSeq (the cursor returned by send_message / an earlier wait) to ignore answers produced '
+      + 'before it. status running → call again; input-required → answer the interactions (each says which tool to use).',
     inputSchema: z.object({ sessionId: z.string(), waitSeconds: z.number().int().min(1).optional(), afterSeq: z.number().int().min(0).optional() }),
   }, tool('wait_for_result', async ({ sessionId, waitSeconds: seconds, afterSeq }: { sessionId: string; waitSeconds?: number; afterSeq?: number }) =>
     waitFor(owned(sessionId), afterSeq, waitSeconds(seconds))))
 
-  server.registerTool('get_status', {
-    description: 'Current state of a session: running or idle, pending approvals/questions, queued messages, agent mode, permission, model, goal, token usage, and the latest turn outcome.',
+  register('get_status', {
+    description: 'Current state of a session: running or idle, what it is doing right now (currentActivity), pending approvals/questions, queued messages, agent mode, permission, model, goal, plan mode, token usage, and the latest turn outcome.',
     inputSchema: z.object({ sessionId: z.string() }),
   }, tool('get_status', async ({ sessionId }: { sessionId: string }) => {
     owned(sessionId)
@@ -366,10 +445,11 @@ export function createWorkspaceServer(deps: WorkspaceToolDeps): McpServer {
       interactions: deps.broker.pending(sessionId),
       team: values.agentTeam?.enabled ? { tasks: values.agentTeam.tasks?.length ?? 0 } : null,
       latestTurn: turnsOf(page.records).at(-1) ?? null,
+      ...(state.running ? { currentActivity: currentActivityOf(page.records) } : {}),
     }
   }))
 
-  server.registerTool('get_latest_result', {
+  register('get_latest_result', {
     description: 'The most recent turn of a session: its status (completed / aborted / error / running), final answer and how many tool calls it made.',
     inputSchema: z.object({ sessionId: z.string() }),
   }, tool('get_latest_result', async ({ sessionId }: { sessionId: string }) => {
@@ -378,7 +458,7 @@ export function createWorkspaceServer(deps: WorkspaceToolDeps): McpServer {
     return latest === undefined ? { sessionId, turn: null } : { sessionId, ...latest }
   }))
 
-  server.registerTool('get_transcript', {
+  register('get_transcript', {
     description: 'Read a session\'s conversation oldest-first: user prompts, assistant answers and (includeTools) one line per tool call. '
       + 'Long sessions are paged from the end: pass the returned nextBeforeSeq as beforeSeq to read earlier messages.',
     inputSchema: z.object({
@@ -404,7 +484,7 @@ export function createWorkspaceServer(deps: WorkspaceToolDeps): McpServer {
     }
   }))
 
-  server.registerTool('cancel', {
+  register('cancel', {
     description: 'Stop the work a session is doing now. Queued messages are kept.',
     inputSchema: z.object({ sessionId: z.string() }),
   }, tool('cancel', async ({ sessionId }: { sessionId: string }) => {
@@ -412,7 +492,7 @@ export function createWorkspaceServer(deps: WorkspaceToolDeps): McpServer {
     return { sessionId, cancelled: true }
   }))
 
-  server.registerTool('manage_queue', {
+  register('manage_queue', {
     description: 'Act on a message still waiting in a session\'s queue (ids from get_status.queue): remove it, steer it into the running turn now, or edit its text.',
     inputSchema: z.object({ sessionId: z.string(), itemId: z.string(), action: z.enum(['remove', 'steer', 'edit']), text: z.string().min(1).optional() }),
   }, tool('manage_queue', async (args: { sessionId: string; itemId: string; action: 'remove' | 'steer' | 'edit'; text?: string }) => {
@@ -425,9 +505,12 @@ export function createWorkspaceServer(deps: WorkspaceToolDeps): McpServer {
     return { sessionId: args.sessionId, itemId: args.itemId, action: args.action }
   }))
 
-  server.registerTool('answer_approval', {
-    description: 'Allow or reject an operation the agent asked approval for (interactions of kind "approval" in '
-      + 'send_message / wait_for_result / get_status). Allow applies to this one operation only.',
+  register('answer_approval', {
+    description: 'Allow or reject an operation the agent asked permission for — ONLY interactions of kind "approval". '
+      + 'They appear when the agent itself requests an escalation beyond its sandbox (e.g. workspace-write / read-only '
+      + 'sessions writing outside the project); a plain sandbox denial goes straight back to the agent as an error and '
+      + 'asks nothing, and danger-full-access never asks. Questions, including plan reviews, use answer_question. '
+      + 'Allow applies to this one operation only.',
     inputSchema: z.object({ sessionId: z.string(), approvalId: z.string(), decision: z.enum(['allow', 'reject']) }),
   }, tool('answer_approval', async ({ sessionId, approvalId, decision }: { sessionId: string; approvalId: string; decision: 'allow' | 'reject' }) => {
     if (!deps.broker.answerApproval(owned(sessionId), approvalId, decision === 'allow')) {
@@ -437,9 +520,10 @@ export function createWorkspaceServer(deps: WorkspaceToolDeps): McpServer {
     return { sessionId, approvalId, decision }
   }))
 
-  server.registerTool('answer_question', {
-    description: 'Answer a question the agent asked the user (interactions of kind "question"; id is the interaction id). '
-      + 'answers: one item per question id with the selected option labels and/or custom text.',
+  register('answer_question', {
+    description: 'Answer interactions of kind "question": questions the agent asked the user AND plan-mode plan reviews '
+      + '(question id "plan-review", options "Approve" / "Keep planning"). questionId is the interaction id; answers has one '
+      + 'item per question id with the selected option labels and/or custom text.',
     inputSchema: z.object({
       sessionId: z.string(),
       questionId: z.string().describe('interaction id, or the tool callId of a question continued in the background'),
@@ -454,9 +538,11 @@ export function createWorkspaceServer(deps: WorkspaceToolDeps): McpServer {
   }))
 
   // ── goal mode and commands ────────────────────────────────────────────────
-  server.registerTool('goal', {
+  register('goal', {
     description: 'Goal mode: give a session an autonomous objective it keeps working on across rounds. '
-      + 'action get | set (objective, maxGoalRounds) | edit | pause | resume | complete | clear.',
+      + 'action get | set (objective, maxGoalRounds) | edit | pause | resume | complete | clear. set/resume return once the '
+      + 'first round runs; follow it with wait_for_result, which keeps waiting while the goal schedules further rounds. '
+      + 'Each goal round is one session turn (roundsStarted counts rounds, not turns); the agent marks the goal complete itself.',
     inputSchema: z.object({
       sessionId: z.string(),
       action: z.enum(['get', 'set', 'edit', 'pause', 'resume', 'complete', 'clear']),
@@ -477,17 +563,24 @@ export function createWorkspaceServer(deps: WorkspaceToolDeps): McpServer {
       case 'set': {
         if (args.objective === undefined) throw new ToolError('set needs an objective')
         goals.remoteExportCreate(agent, { objective: args.objective, ...limits })
-        return { sessionId: args.sessionId, goal: goals.get(agent) ?? null }
+        // The round driver starts the first round asynchronously; return once it runs
+        // so an immediate wait_for_result does not mistake the gap for completion.
+        const running = await startsRunning(args.sessionId, 8000)
+        return { sessionId: args.sessionId, goal: goals.get(agent) ?? null, running, next: 'call wait_for_result to follow the goal rounds' }
       }
       case 'edit': return { sessionId: args.sessionId, goal: goals.edit(agent, ref(), { ...(args.objective === undefined ? {} : { objective: args.objective }), ...limits }) }
       case 'pause': return { sessionId: args.sessionId, goal: goals.pause(agent, ref()) }
-      case 'resume': return { sessionId: args.sessionId, goal: goals.resume(agent, ref()) }
+      case 'resume': {
+        const goal = goals.resume(agent, ref())
+        const running = await startsRunning(args.sessionId, 8000)
+        return { sessionId: args.sessionId, goal, running, next: 'call wait_for_result to follow the goal rounds' }
+      }
       case 'complete': return { sessionId: args.sessionId, goal: goals.complete(agent, ref()) }
       default: goals.clear(agent, ref()); return { sessionId: args.sessionId, goal: null }
     }
   }))
 
-  server.registerTool('list_commands', {
+  register('list_commands', {
     description: 'List the DSH slash commands available in a session (e.g. compact).',
     inputSchema: z.object({ sessionId: z.string() }),
   }, tool('list_commands', async ({ sessionId }: { sessionId: string }) => {
@@ -495,8 +588,9 @@ export function createWorkspaceServer(deps: WorkspaceToolDeps): McpServer {
     return { sessionId, commands: host.commands.list(agent).map(command => ({ name: `/${command.name}`, description: command.description })) }
   }))
 
-  server.registerTool('run_command', {
-    description: 'Run a DSH slash command in an idle session (see list_commands), e.g. "/compact" to compress a long conversation\'s context or "/plan" for plan mode.',
+  register('run_command', {
+    description: 'Run a DSH slash command in an idle session (see list_commands), e.g. "/compact" to compress a long conversation\'s context or "/plan <task>" for plan mode ("/plan off" leaves it). '
+      + 'Browser-only commands such as /export do nothing useful here — read conversations with get_transcript.',
     inputSchema: z.object({ sessionId: z.string(), command: z.string().regex(/^\//, 'must start with /') }),
   }, tool('run_command', async ({ sessionId, command }: { sessionId: string; command: string }) => {
     const agent = await host.agent(owned(sessionId))
@@ -504,10 +598,13 @@ export function createWorkspaceServer(deps: WorkspaceToolDeps): McpServer {
     if (execution === undefined) throw new ToolError(`not a command: ${command}`)
     const result = execution.result as { kind?: unknown; text?: unknown } | undefined
     if (result?.kind === 'error') throw new ToolError(`${command} failed: ${String(result.text ?? 'error')}`)
-    return { sessionId, command, result: execution.result }
+    const running = await startsRunning(sessionId, 3000)
+    return {
+      sessionId, command, result: execution.result, running,
+      ...(running ? { next: 'the agent is working now — call wait_for_result; in plan mode the finished plan arrives as a plan-review question' } : {}),
+    }
   }))
 
-  return server
 }
 
 function transcriptText(content: readonly unknown[]): string {

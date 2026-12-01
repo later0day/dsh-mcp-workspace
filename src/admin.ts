@@ -11,7 +11,7 @@ import { McpServer } from '@modelcontextprotocol/server'
 import { z } from 'zod'
 import { Host, ToolError } from './host.ts'
 import type { TokenStore } from './store.ts'
-import { toolBody } from './tools.ts'
+import { defineProjectTools, SESSION_GUIDE, toolBody, type WorkspaceToolDeps } from './tools.ts'
 
 /** What the admin server needs. */
 export interface AdminToolDeps {
@@ -21,6 +21,8 @@ export interface AdminToolDeps {
   readonly projectRoots: readonly string[]
   /** Public origin used to print endpoint URLs, e.g. https://example.com. */
   readonly endpointBase: (workspaceId: string) => string
+  /** Project-tool dependencies bound to one Workspace (for the projectId-routed tools). */
+  readonly projectDeps: (workspaceId: string) => WorkspaceToolDeps
   readonly log: (message: string) => void
 }
 
@@ -37,11 +39,12 @@ export function createAdminServer(deps: AdminToolDeps): McpServer {
   const { host, store } = deps
   const tool = <T>(name: string, run: (args: T) => Promise<unknown>) => toolBody(name, deps.log, run)
   const server = new McpServer(
-    { name: 'dsh-projects-admin', version: '0.2.0' },
+    { name: 'dsh-platform', version: '0.3.0' },
     {
       capabilities: { tools: {} },
-      instructions: 'Admin endpoint for DSH projects: list or create projects and issue the per-project MCP tokens. '
-        + 'Each project is its own MCP endpoint (see endpoint in the results); use the project endpoint to work with sessions.',
+      instructions: 'Platform endpoint for all DSH projects. Manage projects (list_projects, create_project, rename_project, '
+        + 'delete_project) and per-project MCP tokens; every session tool of a project endpoint is also available here with '
+        + 'a projectId argument (get ids from list_projects). ' + SESSION_GUIDE,
     },
   )
 
@@ -63,13 +66,13 @@ export function createAdminServer(deps: AdminToolDeps): McpServer {
   }))
 
   server.registerTool('create_project', {
-    description: 'Register a directory as a DSH project (creating the directory if asked) and, by default, issue its MCP token. '
-      + 'The token is shown only once. An already registered directory returns the existing project.',
+    description: 'Register a directory as a DSH project (creating the directory if asked). With issueToken it also mints a '
+      + 'project-scoped MCP token (shown only once). An already registered directory returns the existing project.',
     inputSchema: z.object({
       path: z.string().min(1).describe('absolute directory path'),
       title: z.string().min(1).max(80).optional(),
       createDirectory: z.boolean().optional(),
-      issueToken: z.boolean().optional().describe('default true'),
+      issueToken: z.boolean().optional().describe('default false — only needed for clients restricted to this one project; this platform endpoint already reaches it'),
     }),
   }, tool('create_project', async (args: { path: string; title?: string; createDirectory?: boolean; issueToken?: boolean }) => {
     if (!isAbsolute(args.path)) throw new ToolError('path must be absolute')
@@ -80,7 +83,7 @@ export function createAdminServer(deps: AdminToolDeps): McpServer {
     const existed = host.workspaces.list().find(workspace => resolve(workspace.path) === resolve(args.path))
     const workspace = await host.workspaces.create(args.path)
     if (args.title !== undefined && workspace.title !== args.title) await workspace.setTitle(args.title)
-    const issued = args.issueToken === false ? undefined : store.issue(workspace.id, args.title ?? workspace.title)
+    const issued = args.issueToken !== true ? undefined : store.issue(workspace.id, args.title ?? workspace.title)
     deps.log(`project ${existed ? 'reused' : 'created'}: ${workspace.id} ${workspace.path}`)
     return {
       project: { id: workspace.id, title: args.title ?? workspace.title, path: workspace.path, created: existed === undefined },
@@ -107,6 +110,47 @@ export function createAdminServer(deps: AdminToolDeps): McpServer {
       .map(({ id, workspaceId, label, createdAt }) => ({ tokenId: id, projectId: workspaceId, label, createdAt })),
   })))
 
+  server.registerTool('rename_project', {
+    description: 'Rename a project (titles are unique).',
+    inputSchema: z.object({ projectId: z.string(), title: z.string().min(1).max(80) }),
+  }, tool('rename_project', async ({ projectId, title }: { projectId: string; title: string }) => {
+    host.workspace(projectId)
+    await host.workspaceController.rename({ workspaceId: projectId, title })
+    return { projectId, title: host.workspace(projectId).title }
+  }))
+
+  server.registerTool('delete_project', {
+    description: 'Unregister a project from DSH. Files on disk are NOT deleted. By default its sessions are archived '
+      + 'and its MCP tokens revoked; a project with running sessions is refused unless stopRunning is true.',
+    inputSchema: z.object({
+      projectId: z.string(),
+      stopRunning: z.boolean().optional(),
+      archiveSessions: z.boolean().optional().describe('default true'),
+    }),
+  }, tool('delete_project', async (args: { projectId: string; stopRunning?: boolean; archiveSessions?: boolean }) => {
+    const workspace = host.workspace(args.projectId)
+    const ids = new Set(workspace.sessionIds)
+    const archived = new Set(host.workspaces.archivedSessionIds)
+    const { items } = await host.sessions.list({}, AbortSignal.timeout(30_000))
+    const running = items.filter(item => ids.has(item.sessionId) && item.running).map(item => item.sessionId)
+    if (running.length > 0 && args.stopRunning !== true) {
+      throw new ToolError(`project has ${running.length} running session(s): ${running.join(', ')} — pass stopRunning: true to stop them`)
+    }
+    let archivedNow = 0
+    if (args.archiveSessions !== false) {
+      for (const sessionId of workspace.sessionIds) {
+        if (archived.has(sessionId)) continue
+        await host.workspaces.archiveSession(sessionId, { stopActivity: true })
+        archivedNow += 1
+      }
+    }
+    const revoked = store.list().filter(token => token.workspaceId === args.projectId)
+    for (const token of revoked) store.revoke(token.id)
+    const deleted = await host.workspaces.delete(args.projectId)
+    deps.log(`project deleted: ${args.projectId} ${workspace.path} (archived ${archivedNow}, revoked ${revoked.length})`)
+    return { projectId: args.projectId, path: workspace.path, deleted, archivedSessions: archivedNow, revokedTokens: revoked.length, filesKept: true }
+  }))
+
   server.registerTool('revoke_project_token', {
     description: 'Revoke a minted project token by id; clients using it are rejected immediately.',
     inputSchema: z.object({ tokenId: z.string() }),
@@ -114,6 +158,26 @@ export function createAdminServer(deps: AdminToolDeps): McpServer {
     if (!store.revoke(tokenId)) throw new ToolError(`no token ${tokenId}`)
     return { tokenId, revoked: true }
   }))
+
+  // Every project tool, routed by projectId. The definitions are rebuilt per call
+  // against that Workspace so each call runs exactly the project endpoint's logic.
+  const templates = new Map<string, { description: string; inputSchema: z.ZodObject<z.ZodRawShape> }>()
+  defineProjectTools(deps.projectDeps(''), (name, config) => { templates.set(name, config) })
+  for (const [name, config] of templates) {
+    server.registerTool(name, {
+      description: `${config.description} (Platform endpoint: projectId selects the project — see list_projects.)`,
+      inputSchema: config.inputSchema.extend({ projectId: z.string().describe('project id from list_projects') }),
+    }, async (args: Record<string, unknown>) => {
+      const { projectId: rawProjectId, ...rest } = args
+      const projectId = String(rawProjectId)
+      if (host.workspaces.get(projectId) === undefined) {
+        return { isError: true, content: [{ type: 'text', text: `unknown projectId ${projectId} (see list_projects)` }] }
+      }
+      let handler: ((input: unknown) => Promise<import('@modelcontextprotocol/server').CallToolResult>) | undefined
+      defineProjectTools(deps.projectDeps(projectId), (candidate, _config, run) => { if (candidate === name) handler = run })
+      return await handler!(rest)
+    })
+  }
 
   return server
 }

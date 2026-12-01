@@ -14,6 +14,8 @@
  */
 
 import { randomUUID } from 'node:crypto'
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { dirname } from 'node:path'
 
 /** Approval decision vocabulary of @deepseek-ai/dsh-user-approval. */
 export type ApprovalOutcome = 'allowed-once' | 'rejected' | 'cancelled' | 'unavailable'
@@ -39,8 +41,13 @@ interface QuestionRequest {
 
 /** A parked request as the MCP client sees it. */
 export type PendingInteraction =
-  | { kind: 'approval'; id: string; sessionId: string; toolName: string; callId?: string; reason?: string; askedAt: string }
-  | { kind: 'question'; id: string; sessionId: string; questions: QuestionRequest['questions']; askedAt: string }
+  | { kind: 'approval'; id: string; sessionId: string; toolName: string; callId?: string; reason?: string; askedAt: string; answerWith: string }
+  | { kind: 'question'; id: string; sessionId: string; questions: QuestionRequest['questions']; askedAt: string; answerWith: string }
+
+const APPROVAL_HINT = 'answer_approval { approvalId: id, decision: "allow" | "reject" }'
+const QUESTION_HINT = 'answer_question { questionId: id, answers: [{ id: <question id>, selected: [<option label>], custom?: <text> }] }'
+const PLAN_REVIEW_HINT = 'this is a plan review: answer_question { questionId: id, answers: [{ id: "plan-review", selected: ["Approve"] }] } '
+  + 'to accept the plan and let the agent carry it out, or selected ["Keep planning"] (optionally with custom feedback) to send it back'
 
 interface Parked {
   readonly view: PendingInteraction
@@ -57,11 +64,40 @@ export class InteractionBroker {
   private readonly parked = new Map<string, Parked>()
   private readonly watchers = new Set<(sessionId: string) => void>()
 
-  constructor(private readonly fallbackSeconds: number, private readonly log: (message: string) => void) {}
+  /**
+   * @param persistPath - JSON file keeping the driven-session set across DSH
+   *   restarts (so a restarted host still routes those sessions' approvals here).
+   */
+  constructor(
+    private readonly fallbackSeconds: number,
+    private readonly log: (message: string) => void,
+    private readonly persistPath?: string,
+  ) {
+    if (persistPath === undefined) return
+    try {
+      const saved = JSON.parse(readFileSync(persistPath, 'utf8')) as { sessions?: unknown }
+      if (Array.isArray(saved.sessions)) for (const id of saved.sessions) if (typeof id === 'string') this.driven.add(id)
+    } catch { /* first run */ }
+  }
 
   /** Mark a session as driven over MCP: its approvals/questions now come here first. */
   drive(sessionId: string): void {
+    if (this.driven.has(sessionId)) return
     this.driven.add(sessionId)
+    if (this.persistPath === undefined) return
+    try {
+      mkdirSync(dirname(this.persistPath), { recursive: true, mode: 0o700 })
+      const temp = `${this.persistPath}.${process.pid}.tmp`
+      writeFileSync(temp, `${JSON.stringify({ sessions: [...this.driven] })}\n`, { mode: 0o600 })
+      renameSync(temp, this.persistPath)
+    } catch (error) {
+      this.log(`could not persist driven sessions: ${String(error)}`)
+    }
+  }
+
+  /** Whether a session is routed to the MCP client. */
+  isDriven(sessionId: string): boolean {
+    return this.driven.has(sessionId)
   }
 
   /** Listen on the host waterfalls (prepended, so this runs before the web forwarder). */
@@ -74,6 +110,7 @@ export class InteractionBroker {
         ...(request.callId === undefined ? {} : { callId: request.callId }),
         ...(request.reason === undefined ? {} : { reason: request.reason }),
         askedAt: new Date().toISOString(),
+        answerWith: APPROVAL_HINT,
       }))
     }, { prepend: true })
     ctx.on('user-questions/request', (request: QuestionRequest, next: () => Promise<unknown>) => {
@@ -81,6 +118,7 @@ export class InteractionBroker {
       if (sessionId === undefined || !this.driven.has(sessionId)) return next()
       return this.park<unknown>(sessionId, request.signal, undefined, next, id => ({
         kind: 'question', id, sessionId, questions: request.questions, askedAt: new Date().toISOString(),
+        answerWith: request.questions.some(question => question.id === 'plan-review') ? PLAN_REVIEW_HINT : QUESTION_HINT,
       }))
     }, { prepend: true })
   }

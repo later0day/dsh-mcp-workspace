@@ -25,6 +25,12 @@ export interface WorkspaceRegistryLike {
   readonly archivedSessionIds: readonly string[]
   archiveSession(sessionId: string, options?: { stopActivity?: boolean }): Promise<void>
   unarchiveSession(sessionId: string): Promise<void>
+  delete(id: string): Promise<boolean>
+}
+
+/** packages/api/workspace-controller `WorkspaceController` (service `workspaceController`). */
+export interface WorkspaceControllerLike {
+  rename(request: { workspaceId: string; title: string }): Promise<unknown>
 }
 
 /** packages/api/session-controller/src/types.ts `SessionWireEvent`. */

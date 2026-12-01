@@ -140,3 +140,25 @@ export function turnsOf(records: readonly SessionRecord[]): TurnOutcome[] {
 export function finalAnswerOf(records: readonly SessionRecord[]): string | undefined {
   return transcriptOf(records).filter(entry => entry.role === 'assistant').at(-1)?.text
 }
+
+/**
+ * What a running session is doing: the newest tool call of the newest turn
+ * (still open when no tool/result for it has arrived yet).
+ * @param records - recent session history records.
+ */
+export function currentActivityOf(records: readonly SessionRecord[]): { tool: string; since: string; finished: boolean } | null {
+  const events = eventsOf(records)
+  const finished = new Set<string>()
+  let latest: { tool: string; since: string; callId?: string } | null = null
+  for (const event of events) {
+    const data = event.data as Data | null
+    if (data === null || typeof data !== 'object') continue
+    if (event.type === 'tool/call') latest = { tool: describeCall(data), since: new Date(event.time).toISOString(), ...(typeof data.callId === 'string' ? { callId: data.callId } : {}) }
+    if (event.type === 'tool/result') {
+      const id = (data.message as { toolCallId?: unknown } | undefined)?.toolCallId
+      if (typeof id === 'string') finished.add(id)
+    }
+  }
+  if (latest === null) return null
+  return { tool: latest.tool, since: latest.since, finished: latest.callId !== undefined && finished.has(latest.callId) }
+}

@@ -1,15 +1,15 @@
 /**
- * dsh-mcp-workspace — expose each configured DSH Workspace as an MCP server
- * (Streamable HTTP) at `<pathPrefix>/<workspaceId>`. An external MCP client
- * presenting that endpoint's bearer token can list, create, prompt, read and
- * cancel the Workspace's sessions; nothing outside the Workspace is reachable.
+ * dsh-mcp-workspace — expose each DSH Workspace (project) as an MCP server
+ * (Streamable HTTP) at `<pathPrefix>/<workspaceId>`, plus an admin endpoint
+ * at `<pathPrefix>/_admin` to create projects and mint their tokens. A client
+ * presenting a project's token can list, create, prompt, steer, read, cancel
+ * and configure that project's sessions; nothing outside it is reachable.
  *
  * Purely additive host plugin: one prefix route on the existing web server
  * (`auth: 'anonymous'` so the harness's browser auth does not apply — this
- * plugin checks its own per-endpoint token instead; the web server's
- * Host/Origin fence still runs first), and in-process calls to the
- * SessionController / WorkspaceRegistry services. No harness source changes.
- * This is a function plugin — named `name`/`inject`/`Config`/`apply`.
+ * plugin checks its own bearer tokens instead; the web server's Host/Origin
+ * fence still runs first), and in-process calls to host services. No harness
+ * source changes. A function plugin — named `name`/`inject`/`Config`/`apply`.
  * @module dsh-mcp-workspace
  */
 
@@ -17,30 +17,40 @@ import { createHash, timingSafeEqual } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { createMcpHandler } from '@modelcontextprotocol/server'
 import { toNodeHandler, type NodeIncomingMessageLike } from '@modelcontextprotocol/node'
+import { createAdminServer } from './admin.ts'
 import { Config } from './config.ts'
+import { Host, type HostContext } from './host.ts'
+import { InteractionBroker } from './interaction.ts'
+import { defaultStorePath, TokenStore } from './store.ts'
 import { createWorkspaceServer } from './tools.ts'
-import type { SessionControllerLike, WebServerLike, WorkspaceRegistryLike } from './types.ts'
+import type { WebServerLike } from './types.ts'
 
 export { Config } from './config.ts'
 
 /** Loader plugin name. */
 export const name = 'dsh-mcp-workspace'
 
-/** Services required before the route can serve. */
+/** Services required before the route can serve (optional ones are looked up on use). */
 export const inject = ['webServer', 'workspaceRegistry', 'sessionController']
 
-interface HostContext {
+interface PluginContext extends HostContext {
   webServer: WebServerLike
-  workspaceRegistry: WorkspaceRegistryLike
-  sessionController: SessionControllerLike
   effect(execute: () => () => void, label?: string): void
-  logger?: (name: string) => { info(...args: unknown[]): void; warn(...args: unknown[]): void }
+  on(name: string, listener: (...args: any[]) => unknown, options?: boolean | { prepend?: boolean }): () => void
+  logger?: (name: string) => { info(...args: unknown[]): void }
 }
 
 type NodeHandler = (req: IncomingMessage, res: ServerResponse) => Promise<void>
 
-function sha256(text: string): Buffer {
+const ADMIN = '_admin'
+
+function digest(text: string): Buffer {
   return createHash('sha256').update(text).digest()
+}
+
+function matches(token: Buffer, hex: string): boolean {
+  const expected = Buffer.from(hex, 'hex')
+  return expected.length === token.length && timingSafeEqual(token, expected)
 }
 
 function reject(res: ServerResponse, status: number, message: string): void {
@@ -52,65 +62,81 @@ function reject(res: ServerResponse, status: number, message: string): void {
 }
 
 /**
- * Mount the per-Workspace MCP route.
+ * Mount the MCP routes.
  * @param ctx - plugin context carrying the injected host services.
- * @param config - validated endpoint list and wait bounds.
+ * @param config - validated endpoint list, admin token and wait bounds.
  */
-export function apply(ctx: HostContext, config: Config): void {
+export function apply(ctx: PluginContext, config: Config): void {
   const logger = ctx.logger?.('mcp-workspace')
   const log = (message: string): void => { logger ? logger.info(message) : console.log(`[mcp-workspace] ${message}`) }
   const prefix = config.pathPrefix.replace(/\/+$/, '')
+  const host = new Host(ctx)
+  const store = new TokenStore(config.tokenStorePath ?? defaultStorePath())
+  const broker = new InteractionBroker(config.interactionFallbackSeconds, message => log(`[interaction] ${message}`))
+  broker.attach(ctx)
 
-  // Endpoint `workspace` may name an id or a path; resolve to the id on use so a
-  // path configured before its Workspace was registered starts working later.
+  // A configured endpoint may name a Workspace by id or path; resolve on use so
+  // a path configured before its Workspace was registered starts working later.
   const resolveId = (ref: string): string | undefined => {
     if (ctx.workspaceRegistry.get(ref) !== undefined) return ref
     return ctx.workspaceRegistry.list().find(workspace => workspace.path === ref)?.id
   }
-  const endpoints = config.endpoints.map(endpoint => ({
-    ...endpoint,
-    digest: Buffer.from(endpoint.tokenSha256, 'hex'),
-  }))
+  const isAdmin = (token: Buffer): boolean => config.adminTokenSha256 !== undefined && matches(token, config.adminTokenSha256)
+  const projectAllows = (workspaceId: string, token: Buffer): boolean =>
+    isAdmin(token)
+    || config.endpoints.some(endpoint => resolveId(endpoint.workspace) === workspaceId && matches(token, endpoint.tokenSha256))
+    || store.list().some(stored => stored.workspaceId === workspaceId && matches(token, stored.sha256))
+
   const handlers = new Map<string, NodeHandler>()
-  const handlerFor = (workspaceId: string): NodeHandler => {
-    let handler = handlers.get(workspaceId)
+  const nodeHandler = (key: string, factory: () => ReturnType<typeof createWorkspaceServer>): NodeHandler => {
+    let handler = handlers.get(key)
     if (handler === undefined) {
-      const mcp = createMcpHandler(() => createWorkspaceServer({
-        workspaceId,
-        workspaces: ctx.workspaceRegistry,
-        sessions: ctx.sessionController,
-        defaultWaitSeconds: config.defaultWaitSeconds,
-        maxWaitSeconds: config.maxWaitSeconds,
-        log: message => log(`[${workspaceId.slice(0, 8)}] ${message}`),
-      }))
-      const node = toNodeHandler(mcp)
+      const node = toNodeHandler(createMcpHandler(factory))
       handler = (req, res) => node(req as NodeIncomingMessageLike, res)
-      handlers.set(workspaceId, handler)
+      handlers.set(key, handler)
     }
     return handler
   }
+  const projectHandler = (workspaceId: string): NodeHandler => nodeHandler(workspaceId, () => createWorkspaceServer({
+    workspaceId,
+    host,
+    broker,
+    defaultWaitSeconds: config.defaultWaitSeconds,
+    maxWaitSeconds: config.maxWaitSeconds,
+    log: message => log(`[${workspaceId.slice(0, 8)}] ${message}`),
+  }))
 
   ctx.effect(() => ctx.webServer.register({
     kind: 'prefix',
     path: prefix,
     auth: 'anonymous',
     handler: async (req, res) => {
-      const pathname = new URL(req.url ?? '/', 'http://dsh.internal').pathname
-      const workspaceId = pathname.slice(prefix.length + 1).split('/')[0] ?? ''
-      const endpoint = endpoints.find(candidate => resolveId(candidate.workspace) === workspaceId)
-      if (workspaceId === '' || endpoint === undefined) {
-        reject(res, 404, 'unknown MCP workspace endpoint')
-        return
-      }
+      const url = new URL(req.url ?? '/', 'http://dsh.internal')
+      const target = url.pathname.slice(prefix.length + 1).split('/')[0] ?? ''
       const header = String(req.headers.authorization ?? '')
-      const token = /^Bearer\s+(.+)$/i.exec(header)?.[1]?.trim()
-      if (token === undefined || !timingSafeEqual(sha256(token), endpoint.digest)) {
-        log(`rejected ${req.method} ${pathname} from ${req.socket.remoteAddress}: bad or missing token`)
-        reject(res, 401, 'missing or invalid bearer token')
+      const bearer = /^Bearer\s+(.+)$/i.exec(header)?.[1]?.trim()
+      const token = bearer === undefined ? undefined : digest(bearer)
+      if (target === ADMIN) {
+        if (config.adminTokenSha256 === undefined) { reject(res, 404, 'admin endpoint is not enabled'); return }
+        if (token === undefined || !isAdmin(token)) { log(`rejected admin request from ${req.socket.remoteAddress}`); reject(res, 401, 'missing or invalid admin token'); return }
+        const origin = config.publicOrigin ?? `http://${req.headers.host ?? 'localhost'}`
+        await nodeHandler(ADMIN, () => createAdminServer({
+          host,
+          store,
+          projectRoots: config.projectRoots,
+          endpointBase: workspaceId => `${origin.replace(/\/+$/, '')}${prefix}/${workspaceId}`,
+          log: message => log(`[admin] ${message}`),
+        }))(req, res)
         return
       }
-      await handlerFor(workspaceId)(req, res)
+      if (target === '' || ctx.workspaceRegistry.get(target) === undefined) { reject(res, 404, 'unknown MCP project endpoint'); return }
+      if (token === undefined || !projectAllows(target, token)) {
+        log(`rejected ${req.method} ${url.pathname} from ${req.socket.remoteAddress}: bad or missing token`)
+        reject(res, 401, 'missing or invalid bearer token for this project')
+        return
+      }
+      await projectHandler(target)(req, res)
     },
   }), 'mcp-workspace: route')
-  log(`serving ${endpoints.length} workspace endpoint(s) under ${prefix}/<workspaceId>`)
+  log(`serving project endpoints under ${prefix}/<workspaceId>${config.adminTokenSha256 ? ` and ${prefix}/${ADMIN}` : ''}`)
 }

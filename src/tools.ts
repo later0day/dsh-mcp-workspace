@@ -1,184 +1,516 @@
 /**
- * The MCP surface of one Workspace: a fresh McpServer per request (stateless
- * Streamable HTTP) whose tools drive that Workspace's DSH sessions through the
- * in-process SessionController. Every session-addressed tool first checks the
- * session belongs to the Workspace, so a token for one project can never read
- * or drive another project's sessions.
+ * The MCP surface of one Workspace (project): a fresh McpServer per request
+ * (stateless Streamable HTTP) whose tools drive that project's DSH sessions
+ * through in-process host services. Every session-addressed tool first checks
+ * the session belongs to the project, so a project token can never read or
+ * drive another project's sessions.
+ *
+ * DSH sessions are long-lived conversations with several modes, surfaced here:
+ *  - agent mode (agent preset: ptc / standard / minimal …) — fixed once the
+ *    first message is sent, so it is chosen at create time;
+ *  - permission preset (read-only / workspace-write / danger-full-access);
+ *  - model (per session; the web UI's default model is left untouched);
+ *  - delivery: `queue` (next turn) or `steer` (inject into the running turn);
+ *  - goal mode (autonomous multi-round objective) and slash commands.
  * @module dsh-mcp-workspace/tools
  */
 
 import { randomUUID } from 'node:crypto'
 import { McpServer, type CallToolResult } from '@modelcontextprotocol/server'
 import { z } from 'zod'
-import { finalAnswerOf, transcriptOf } from './transcript.ts'
-import type { SessionControllerLike, SessionSummary, WorkspaceLike, WorkspaceRegistryLike } from './types.ts'
+import { Host, ToolError } from './host.ts'
+import type { InteractionBroker } from './interaction.ts'
+import { finalAnswerOf, transcriptOf, turnsOf } from './transcript.ts'
+import type { GoalRef, ModelSelection, SessionProjectionValues, SessionState } from './types.ts'
 
-/** What one Workspace server needs from the host. */
+/** What one project server needs. */
 export interface WorkspaceToolDeps {
   readonly workspaceId: string
-  readonly workspaces: WorkspaceRegistryLike
-  readonly sessions: SessionControllerLike
+  readonly host: Host
   readonly defaultWaitSeconds: number
   readonly maxWaitSeconds: number
+  readonly broker: InteractionBroker
   readonly log: (message: string) => void
 }
 
-class ScopeError extends Error {}
-
-function json(value: unknown): CallToolResult {
-  return { content: [{ type: 'text', text: JSON.stringify(value, null, 2) }], structuredContent: value as Record<string, unknown> }
+/** Wrap a tool body: JSON result, errors as `isError` text. */
+export function toolBody<T>(name: string, log: (message: string) => void, run: (args: T) => Promise<unknown>) {
+  return async (args: T): Promise<CallToolResult> => {
+    try {
+      const value = await run(args)
+      return { content: [{ type: 'text', text: JSON.stringify(value, null, 2) }], structuredContent: value as Record<string, unknown> }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      if (!(error instanceof ToolError)) log(`${name} failed: ${message}`)
+      return { isError: true, content: [{ type: 'text', text: message }] }
+    }
+  }
 }
 
-function failure(error: unknown): CallToolResult {
-  const message = error instanceof Error ? error.message : String(error)
-  return { isError: true, content: [{ type: 'text', text: message }] }
+const timeout = (seconds: number): AbortSignal => AbortSignal.timeout(seconds * 1000)
+
+const modelSchema = z.object({
+  provider: z.string().describe('provider id from list_models, e.g. "qwen"'),
+  model: z.string().describe('model id from list_models'),
+  reasoningEffort: z.string().optional(),
+})
+const sessionOptionsShape = {
+  mode: z.string().optional().describe('agent mode (agent preset) for a NEW session: see project_info.modes; fixed after the first message'),
+  permission: z.string().optional().describe('permission preset: read-only | workspace-write | danger-full-access'),
+  model: modelSchema.optional(),
+  title: z.string().min(1).max(120).optional(),
 }
 
-function withTimeout(seconds: number): AbortSignal {
-  return AbortSignal.timeout(seconds * 1000)
+function statusOf(reason: 'idle' | 'input-required' | 'timeout'): string {
+  return reason === 'idle' ? 'completed' : reason === 'timeout' ? 'running' : 'input-required'
 }
 
 /**
- * Build the MCP server for one Workspace.
- * @param deps - host services and the Workspace this endpoint is bound to.
- * @returns a server exposing the Workspace's session tools.
+ * Build the MCP server for one project.
+ * @param deps - host adapter and the Workspace this endpoint is bound to.
  */
 export function createWorkspaceServer(deps: WorkspaceToolDeps): McpServer {
-  const workspace = (): WorkspaceLike => {
-    const found = deps.workspaces.get(deps.workspaceId)
-    if (found === undefined) throw new ScopeError(`workspace ${deps.workspaceId} no longer exists`)
-    return found
+  const { host, workspaceId } = deps
+  const owned = (sessionId: string): string => host.owned(workspaceId, sessionId)
+  const tool = <T>(name: string, run: (args: T) => Promise<unknown>) => toolBody(name, deps.log, run)
+  const waitSeconds = (requested?: number): number => Math.min(requested ?? deps.defaultWaitSeconds, deps.maxWaitSeconds)
+
+  const projections = async (sessionId: string): Promise<SessionProjectionValues> =>
+    (await host.sessions.projections({ sessionId }, timeout(30)))?.values ?? {}
+
+  const pendingQuestions = (values: SessionProjectionValues): unknown[] =>
+    [...(values.userQuestions?.active ?? [])]
+
+  /** Apply permission/model/title to a session (mode is create-time only). */
+  const applyOptions = async (sessionId: string, options: { permission?: string; model?: ModelSelection; title?: string }) => {
+    if (options.permission !== undefined) await host.setPermission(sessionId, options.permission)
+    if (options.model !== undefined) await host.selectModel(sessionId, options.model)
+    if (options.title !== undefined) await host.sessions.rename({ sessionId, title: options.title })
   }
-  const ownedSession = (sessionId: string): string => {
-    if (!workspace().sessionIds.includes(sessionId)) {
-      throw new ScopeError(`session ${sessionId} does not belong to this workspace`)
+
+  const createSession = async (options: { mode?: string; permission?: string; model?: ModelSelection; title?: string }) => {
+    if (options.mode !== undefined) {
+      const modes = (await host.agentPresets.remoteExportList()).presets.map(preset => preset.id)
+      if (!modes.includes(options.mode)) throw new ToolError(`unknown mode '${options.mode}' (one of: ${modes.join(', ')})`)
     }
-    return sessionId
+    const { sessionId, agentPreset } = await host.sessions.create({
+      workspaceId,
+      ...(options.mode === undefined ? {} : { agentPreset: options.mode }),
+    })
+    deps.broker.drive(sessionId)
+    await applyOptions(sessionId, options)
+    deps.log(`created ${sessionId}${agentPreset ? ` mode=${agentPreset}` : ''}`)
+    return { sessionId, mode: agentPreset ?? null }
   }
-  const summaries = async (): Promise<SessionSummary[]> => {
-    const ids = new Set(workspace().sessionIds)
-    const { items } = await deps.sessions.list({}, withTimeout(30))
-    return items.filter(item => ids.has(item.sessionId))
-  }
-  const tool = <T>(name: string, run: (args: T) => Promise<unknown>) => async (args: T): Promise<CallToolResult> => {
+
+  const waitFor = async (sessionId: string, afterSeq: number | undefined, seconds: number) => {
+    // The host wait cannot see requests this plugin parks for the MCP client,
+    // so race it against the broker and stop as soon as one appears.
+    const parked = new AbortController()
+    const settled = new AbortController()
+    void deps.broker.whenPending(sessionId, settled.signal).then(() => { if (!settled.signal.aborted) parked.abort() })
+    let result
     try {
-      return json(await run(args))
+      result = await host.sessions.wait({
+        sessionId,
+        timeoutMs: seconds * 1000,
+        ...(afterSeq === undefined ? {} : { afterSeq }),
+      }, AbortSignal.any([timeout(seconds + 30), parked.signal]))
     } catch (error) {
-      deps.log(`${name} failed: ${error instanceof Error ? error.message : String(error)}`)
-      return failure(error)
+      if (!parked.signal.aborted) throw error
+      const state = await host.sessions.state({ sessionId }, timeout(30))
+      return { sessionId, status: 'input-required', answer: null, cursor: state.cursor, interactions: deps.broker.pending(sessionId) }
+    } finally {
+      settled.abort()
     }
-  }
-
-  const ws = workspace()
-  const server = new McpServer(
-    { name: `dsh-workspace-${ws.title}`, version: '0.1.0' },
-    {
-      capabilities: { tools: {} },
-      instructions: `This server is the DSH project "${ws.title}" (${ws.path}). `
-        + 'Each session is a DSH coding-agent conversation running in that directory. '
-        + 'Use send_message to give the agent a task and receive its final answer; '
-        + 'use list_sessions / get_transcript to review earlier work.',
-    },
-  )
-
-  server.registerTool('workspace_info', {
-    description: 'Describe this DSH project: id, title, directory and session count.',
-    inputSchema: z.object({}),
-  }, tool('workspace_info', async () => {
-    const current = workspace()
-    return { id: current.id, title: current.title, path: current.path, sessionCount: current.sessionIds.length }
-  }))
-
-  server.registerTool('list_sessions', {
-    description: 'List this project\'s sessions, most recently active first.',
-    inputSchema: z.object({ limit: z.number().int().min(1).max(200).optional() }),
-  }, tool('list_sessions', async ({ limit }: { limit?: number }) => {
-    const rows = (await summaries())
-      .sort((a, b) => b.updatedAt - a.updatedAt)
-      .slice(0, limit ?? 50)
-      .map(item => ({
-        sessionId: item.sessionId,
-        title: item.projections?.values?.title ?? null,
-        running: item.running,
-        blank: item.blank,
-        updatedAt: new Date(item.updatedAt).toISOString(),
-      }))
-    return { sessions: rows }
-  }))
-
-  server.registerTool('create_session', {
-    description: 'Start a new, empty DSH session in this project. Optionally give it a title.',
-    inputSchema: z.object({ title: z.string().min(1).max(120).optional() }),
-  }, tool('create_session', async ({ title }: { title?: string }) => {
-    const { sessionId } = await deps.sessions.create({ workspaceId: deps.workspaceId })
-    if (title !== undefined) await deps.sessions.rename({ sessionId, title })
-    return { sessionId }
-  }))
-
-  server.registerTool('send_message', {
-    description: 'Send a task or message to a DSH session and (by default) wait for the agent to finish, '
-      + 'returning its final answer. Omit sessionId to start a new session. If the agent is still working '
-      + 'when the wait ends, status is "running" — call get_status / get_transcript later.',
-    inputSchema: z.object({
-      message: z.string().min(1),
-      sessionId: z.string().optional(),
-      wait: z.boolean().optional(),
-      waitSeconds: z.number().int().min(1).optional(),
-    }),
-  }, tool('send_message', async (args: { message: string; sessionId?: string; wait?: boolean; waitSeconds?: number }) => {
-    const sessionId = args.sessionId === undefined
-      ? (await deps.sessions.create({ workspaceId: deps.workspaceId })).sessionId
-      : ownedSession(args.sessionId)
-    const before = await deps.sessions.state({ sessionId }, withTimeout(30))
-    await deps.sessions.prompt({
-      requestId: randomUUID(),
-      sessionId,
-      mode: 'queue',
-      content: [{ type: 'text', text: args.message }],
-    }, withTimeout(30))
-    deps.log(`send_message → ${sessionId}`)
-    if (args.wait === false) return { sessionId, status: 'accepted' }
-    const waitSeconds = Math.min(args.waitSeconds ?? deps.defaultWaitSeconds, deps.maxWaitSeconds)
-    const result = await deps.sessions.wait({
-      sessionId,
-      timeoutMs: waitSeconds * 1000,
-      afterSeq: before.cursor,
-    }, withTimeout(waitSeconds + 30))
-    const status = result.reason === 'idle' ? 'completed' : result.reason === 'timeout' ? 'running' : 'input-required'
+    const values = result.reason === 'input-required' ? await projections(sessionId) : undefined
+    // Idle only means the agent stopped; the turn's own end reason says whether
+    // it actually completed (vs max-tokens, aborted, error …).
+    let status = statusOf(result.reason)
+    let turn: number | undefined
+    if (result.reason === 'idle') {
+      const page = await host.sessions.events({ address: { kind: 'session', sessionId }, maxMessages: 12 }, timeout(30))
+      const latest = turnsOf(page.records).at(-1)
+      if (latest !== undefined) { status = latest.status; turn = latest.turn }
+    }
     return {
       sessionId,
       status,
+      ...(turn === undefined ? {} : { turn }),
       answer: finalAnswerOf(result.output.records) ?? null,
+      cursor: result.state.cursor,
       ...(result.state.pendingInput.length > 0 ? { pendingInput: result.state.pendingInput } : {}),
+      ...(values !== undefined && pendingQuestions(values).length > 0 ? { questions: pendingQuestions(values) } : {}),
+      ...(deps.broker.pending(sessionId).length > 0 ? { interactions: deps.broker.pending(sessionId) } : {}),
+    }
+  }
+
+  const summarizeState = (state: SessionState) => ({
+    running: state.running,
+    active: state.active,
+    cursor: state.cursor,
+    pendingInput: state.pendingInput,
+    queue: (state.queue ?? []).map(item => ({ id: item.id, placement: item.placement, text: transcriptText(item.content) })),
+  })
+
+  const ws = host.workspace(workspaceId)
+  const server = new McpServer(
+    { name: `dsh-project-${ws.title}`, version: '0.2.0' },
+    {
+      capabilities: { tools: {} },
+      instructions: [
+        `This MCP server is the DSH project "${ws.title}" (directory ${ws.path}).`,
+        'Each session is a long-lived DSH coding-agent conversation running in that directory.',
+        'Typical flow: send_message (optionally with mode/permission/model for a new session) → read the answer;',
+        'a wait returns status "running" when the task outlasts it — keep calling wait_for_result (each call waits up to ~45s) or poll get_status / get_latest_result.',
+        'Use delivery:"steer" to redirect a running task; cancel to stop it.',
+        'goal sets an autonomous multi-round objective; run_command runs DSH slash commands such as /compact.',
+      ].join(' '),
+    },
+  )
+
+  // ── discovery ─────────────────────────────────────────────────────────────
+  server.registerTool('project_info', {
+    description: 'Describe this project: id, title, directory, session counts, and the available agent modes, permission presets and default model.',
+    inputSchema: z.object({}),
+  }, tool('project_info', async () => {
+    const current = host.workspace(workspaceId)
+    const archived = new Set(host.workspaces.archivedSessionIds)
+    const catalog = await host.sessions.modelCatalog()
+    const modes = await host.agentPresets.remoteExportList().catch(() => ({ presets: [] }))
+    const permissions = (() => { try { return host.permissionPresets.catalog() } catch { return undefined } })()
+    return {
+      id: current.id,
+      title: current.title,
+      path: current.path,
+      sessions: current.sessionIds.filter(id => !archived.has(id)).length,
+      archivedSessions: current.sessionIds.filter(id => archived.has(id)).length,
+      modes: modes.presets.map(preset => ({ id: preset.id, default: preset.isDefault })),
+      permissions: permissions?.options.map(option => option.value) ?? [],
+      defaultPermission: permissions?.defaultPreset ?? null,
+      defaultModel: catalog.default,
     }
   }))
 
+  server.registerTool('list_models', {
+    description: 'List models available for sessions (provider id, model id, reasoning efforts).',
+    inputSchema: z.object({}),
+  }, tool('list_models', async () => {
+    const catalog = await host.sessions.modelCatalog()
+    return {
+      default: catalog.default,
+      providers: catalog.groups.map(group => ({
+        provider: group.id,
+        name: group.name,
+        models: group.models.map(model => ({ model: model.id, name: model.name, ...(model.reasoning ? { reasoningEfforts: model.reasoning.efforts.map(effort => effort.id) } : {}) })),
+      })),
+    }
+  }))
+
+  server.registerTool('list_sessions', {
+    description: 'List this project\'s sessions, most recently active first. With query, full-text search within the project.',
+    inputSchema: z.object({
+      limit: z.number().int().min(1).max(200).optional(),
+      includeArchived: z.boolean().optional(),
+      query: z.string().min(1).optional(),
+    }),
+  }, tool('list_sessions', async ({ limit, includeArchived, query }: { limit?: number; includeArchived?: boolean; query?: string }) => {
+    const ids = new Set(host.workspace(workspaceId).sessionIds)
+    const archived = new Set(host.workspaces.archivedSessionIds)
+    const { items } = await host.sessions.list({}, timeout(30))
+    let rows = items.filter(item => ids.has(item.sessionId) && (includeArchived === true || !archived.has(item.sessionId)))
+    let snippets = new Map<string, string | undefined>()
+    let searchMode: 'index' | 'scan' | undefined
+    if (query !== undefined) {
+      try {
+        const hits = await host.sessions.search({ query }, timeout(30))
+        snippets = new Map(hits.items.map(hit => [hit.sessionId, hit.snippet]))
+        searchMode = 'index'
+      } catch {
+        // The session-query index can be disabled per deployment (openAt "never");
+        // fall back to scanning this project's titles and recent transcripts.
+        searchMode = 'scan'
+        const needle = query.toLowerCase()
+        for (const item of rows.slice().sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 60)) {
+          const title = item.projections?.values?.title ?? ''
+          if (title.toLowerCase().includes(needle)) { snippets.set(item.sessionId, title); continue }
+          const page = await host.sessions.events({ address: { kind: 'session', sessionId: item.sessionId }, maxMessages: 200 }, timeout(30))
+          const hit = transcriptOf(page.records).find(entry => entry.text.toLowerCase().includes(needle))
+          if (hit) snippets.set(item.sessionId, hit.text.slice(0, 160))
+        }
+      }
+      rows = rows.filter(item => snippets.has(item.sessionId))
+    }
+    return {
+      ...(searchMode === undefined ? {} : { searchMode }),
+      sessions: rows
+        .sort((a, b) => b.updatedAt - a.updatedAt)
+        .slice(0, limit ?? 50)
+        .map(item => ({
+          sessionId: item.sessionId,
+          title: item.projections?.values?.title ?? null,
+          mode: item.projections?.values?.agentPreset ?? null,
+          running: item.running,
+          blank: item.blank,
+          archived: archived.has(item.sessionId),
+          updatedAt: new Date(item.updatedAt).toISOString(),
+          ...(snippets.get(item.sessionId) ? { snippet: snippets.get(item.sessionId) } : {}),
+        })),
+    }
+  }))
+
+  // ── session lifecycle ─────────────────────────────────────────────────────
+  server.registerTool('create_session', {
+    description: 'Start a new, empty session in this project, optionally choosing its agent mode, permission preset, model and title.',
+    inputSchema: z.object(sessionOptionsShape),
+  }, tool('create_session', async (options: { mode?: string; permission?: string; model?: ModelSelection; title?: string }) => createSession(options)))
+
+  server.registerTool('update_session', {
+    description: 'Change an existing session\'s permission preset, model or title. (Agent mode cannot change after the first message.)',
+    inputSchema: z.object({ sessionId: z.string(), permission: z.string().optional(), model: modelSchema.optional(), title: z.string().min(1).max(120).optional() }),
+  }, tool('update_session', async (args: { sessionId: string; permission?: string; model?: ModelSelection; title?: string }) => {
+    await applyOptions(owned(args.sessionId), args)
+    return { sessionId: args.sessionId, updated: Object.keys(args).filter(key => key !== 'sessionId') }
+  }))
+
+  server.registerTool('fork_session', {
+    description: 'Copy a session\'s conversation (up to the latest completed turn, or atSeq) into a new session in this project.',
+    inputSchema: z.object({ sessionId: z.string(), atSeq: z.number().int().min(0).optional() }),
+  }, tool('fork_session', async ({ sessionId, atSeq }: { sessionId: string; atSeq?: number }) => {
+    const forked = await host.sessions.fork({ sessionId: owned(sessionId), ...(atSeq === undefined ? {} : { atSeq }) })
+    deps.broker.drive(forked.sessionId)
+    return { sessionId: forked.sessionId, forkedFrom: sessionId }
+  }))
+
+  server.registerTool('archive_session', {
+    description: 'Archive (hide) or unarchive a session of this project. Archiving a running session stops it first.',
+    inputSchema: z.object({ sessionId: z.string(), archived: z.boolean().optional() }),
+  }, tool('archive_session', async ({ sessionId, archived }: { sessionId: string; archived?: boolean }) => {
+    owned(sessionId)
+    if (archived === false) await host.workspaces.unarchiveSession(sessionId)
+    else await host.workspaces.archiveSession(sessionId, { stopActivity: true })
+    return { sessionId, archived: archived !== false }
+  }))
+
+  // ── conversation ──────────────────────────────────────────────────────────
+  server.registerTool('send_message', {
+    description: 'Send a message to a session (omit sessionId to start a new one, optionally with mode/permission/model/title) '
+      + 'and by default wait for the agent to finish, returning its final answer. delivery "queue" (default) runs it as the '
+      + 'next turn; "steer" injects it into the turn that is running now. status: completed | running (wait ended first; '
+      + 'call wait_for_result again) | input-required (the agent waits for an approval or an answer) | the turn\'s other end '
+      + 'reason (aborted, error, max-tokens …).',
+    inputSchema: z.object({
+      message: z.string().min(1),
+      sessionId: z.string().optional(),
+      delivery: z.enum(['queue', 'steer']).optional(),
+      wait: z.boolean().optional().describe('default true'),
+      waitSeconds: z.number().int().min(1).optional(),
+      ...sessionOptionsShape,
+    }),
+  }, tool('send_message', async (args: {
+    message: string; sessionId?: string; delivery?: 'queue' | 'steer'; wait?: boolean; waitSeconds?: number
+    mode?: string; permission?: string; model?: ModelSelection; title?: string
+  }) => {
+    let sessionId: string
+    if (args.sessionId === undefined) {
+      sessionId = (await createSession(args)).sessionId
+    } else {
+      sessionId = owned(args.sessionId)
+      if (args.mode !== undefined) throw new ToolError('mode can only be chosen for a new session (omit sessionId)')
+      await applyOptions(sessionId, args)
+    }
+    deps.broker.drive(sessionId)
+    const before = await host.sessions.state({ sessionId }, timeout(30))
+    if (args.delivery === 'steer' && !before.running) throw new ToolError('steer needs a running turn; the session is idle — send with delivery "queue"')
+    await host.sessions.prompt({
+      requestId: randomUUID(),
+      sessionId,
+      mode: args.delivery ?? 'queue',
+      content: [{ type: 'text', text: args.message }],
+    }, timeout(30))
+    deps.log(`send_message (${args.delivery ?? 'queue'}) → ${sessionId}`)
+    if (args.wait === false) return { sessionId, status: 'accepted', cursor: before.cursor }
+    return await waitFor(sessionId, before.cursor, waitSeconds(args.waitSeconds))
+  }))
+
+  server.registerTool('wait_for_result', {
+    description: 'Wait until a session finishes its current work (or needs input, or the wait ends) and return the latest answer. '
+      + 'Pass afterSeq (the cursor returned by send_message) to only collect answers produced after it.',
+    inputSchema: z.object({ sessionId: z.string(), waitSeconds: z.number().int().min(1).optional(), afterSeq: z.number().int().min(0).optional() }),
+  }, tool('wait_for_result', async ({ sessionId, waitSeconds: seconds, afterSeq }: { sessionId: string; waitSeconds?: number; afterSeq?: number }) =>
+    waitFor(owned(sessionId), afterSeq, waitSeconds(seconds))))
+
   server.registerTool('get_status', {
-    description: 'Report whether a session of this project is running or waiting for input.',
+    description: 'Current state of a session: running or idle, pending approvals/questions, queued messages, agent mode, permission, model, goal, token usage, and the latest turn outcome.',
     inputSchema: z.object({ sessionId: z.string() }),
   }, tool('get_status', async ({ sessionId }: { sessionId: string }) => {
-    const state = await deps.sessions.state({ sessionId: ownedSession(sessionId) }, withTimeout(30))
-    return { sessionId, running: state.running, active: state.active, pendingInput: state.pendingInput, cursor: state.cursor }
+    owned(sessionId)
+    const [state, values, page] = await Promise.all([
+      host.sessions.state({ sessionId }, timeout(30)),
+      projections(sessionId),
+      host.sessions.events({ address: { kind: 'session', sessionId }, maxMessages: 8 }, timeout(30)),
+    ])
+    return {
+      sessionId,
+      title: values.title ?? null,
+      ...summarizeState(state),
+      mode: values.agentPreset ?? null,
+      permission: values.permissions?.currentValue ?? null,
+      model: values.modelSelection?.next ?? values.modelSelection?.lastUsed ?? null,
+      goal: values.goal ?? null,
+      plan: values.plan ?? null,
+      tokenUsage: values.tokenUsage ?? null,
+      questions: pendingQuestions(values),
+      interactions: deps.broker.pending(sessionId),
+      team: values.agentTeam?.enabled ? { tasks: values.agentTeam.tasks?.length ?? 0 } : null,
+      latestTurn: turnsOf(page.records).at(-1) ?? null,
+    }
+  }))
+
+  server.registerTool('get_latest_result', {
+    description: 'The most recent turn of a session: its status (completed / aborted / error / running), final answer and how many tool calls it made.',
+    inputSchema: z.object({ sessionId: z.string() }),
+  }, tool('get_latest_result', async ({ sessionId }: { sessionId: string }) => {
+    const page = await host.sessions.events({ address: { kind: 'session', sessionId: owned(sessionId) }, maxMessages: 12 }, timeout(30))
+    const latest = turnsOf(page.records).at(-1)
+    return latest === undefined ? { sessionId, turn: null } : { sessionId, ...latest }
   }))
 
   server.registerTool('get_transcript', {
-    description: 'Read the conversation of a session in this project (user prompts and assistant answers, oldest first).',
-    inputSchema: z.object({ sessionId: z.string(), maxMessages: z.number().int().min(1).max(200).optional() }),
-  }, tool('get_transcript', async ({ sessionId, maxMessages }: { sessionId: string; maxMessages?: number }) => {
-    const page = await deps.sessions.events({
-      address: { kind: 'session', sessionId: ownedSession(sessionId) },
-      maxMessages: maxMessages ?? 40,
-    }, withTimeout(30))
-    return { sessionId, messages: transcriptOf(page.records), hasMore: page.hasMore }
+    description: 'Read a session\'s conversation oldest-first: user prompts, assistant answers and (includeTools) one line per tool call. '
+      + 'Long sessions are paged from the end: pass the returned nextBeforeSeq as beforeSeq to read earlier messages.',
+    inputSchema: z.object({
+      sessionId: z.string(),
+      maxMessages: z.number().int().min(1).max(200).optional(),
+      beforeSeq: z.number().int().min(0).optional(),
+      includeTools: z.boolean().optional(),
+    }),
+  }, tool('get_transcript', async (args: { sessionId: string; maxMessages?: number; beforeSeq?: number; includeTools?: boolean }) => {
+    const page = await host.sessions.events({
+      address: { kind: 'session', sessionId: owned(args.sessionId) },
+      maxMessages: args.maxMessages ?? 40,
+      ...(args.beforeSeq === undefined ? {} : { beforeSeq: args.beforeSeq }),
+    }, timeout(30))
+    const messages = transcriptOf(page.records, { includeTools: args.includeTools === true })
+    const firstSeq = page.records.reduce((min, record) => Math.min(min, record.event?.seq ?? min), Number.POSITIVE_INFINITY)
+    return {
+      sessionId: args.sessionId,
+      messages,
+      turns: turnsOf(page.records).map(({ turn, status, toolCalls }) => ({ turn, status, toolCalls })),
+      hasMore: page.hasMore,
+      ...(page.hasMore && Number.isFinite(firstSeq) ? { nextBeforeSeq: firstSeq } : {}),
+    }
   }))
 
   server.registerTool('cancel', {
-    description: 'Stop the current work of a running session in this project.',
+    description: 'Stop the work a session is doing now. Queued messages are kept.',
     inputSchema: z.object({ sessionId: z.string() }),
   }, tool('cancel', async ({ sessionId }: { sessionId: string }) => {
-    await deps.sessions.cancel({ sessionId: ownedSession(sessionId) })
+    await host.sessions.cancel({ sessionId: owned(sessionId) })
     return { sessionId, cancelled: true }
   }))
 
+  server.registerTool('manage_queue', {
+    description: 'Act on a message still waiting in a session\'s queue (ids from get_status.queue): remove it, steer it into the running turn now, or edit its text.',
+    inputSchema: z.object({ sessionId: z.string(), itemId: z.string(), action: z.enum(['remove', 'steer', 'edit']), text: z.string().min(1).optional() }),
+  }, tool('manage_queue', async (args: { sessionId: string; itemId: string; action: 'remove' | 'steer' | 'edit'; text?: string }) => {
+    if (args.action === 'edit' && args.text === undefined) throw new ToolError('edit needs text')
+    await host.sessions.updateQueue({
+      sessionId: owned(args.sessionId),
+      itemId: args.itemId,
+      action: args.action === 'edit' ? { kind: 'edit', content: [{ type: 'text', text: args.text! }] } : { kind: args.action },
+    })
+    return { sessionId: args.sessionId, itemId: args.itemId, action: args.action }
+  }))
+
+  server.registerTool('answer_approval', {
+    description: 'Allow or reject an operation the agent asked approval for (interactions of kind "approval" in '
+      + 'send_message / wait_for_result / get_status). Allow applies to this one operation only.',
+    inputSchema: z.object({ sessionId: z.string(), approvalId: z.string(), decision: z.enum(['allow', 'reject']) }),
+  }, tool('answer_approval', async ({ sessionId, approvalId, decision }: { sessionId: string; approvalId: string; decision: 'allow' | 'reject' }) => {
+    if (!deps.broker.answerApproval(owned(sessionId), approvalId, decision === 'allow')) {
+      throw new ToolError(`no pending approval ${approvalId} in this session (it may have been answered, withdrawn or handed to the web UI)`)
+    }
+    deps.log(`approval ${approvalId} ${decision} for ${sessionId}`)
+    return { sessionId, approvalId, decision }
+  }))
+
+  server.registerTool('answer_question', {
+    description: 'Answer a question the agent asked the user (interactions of kind "question"; id is the interaction id). '
+      + 'answers: one item per question id with the selected option labels and/or custom text.',
+    inputSchema: z.object({
+      sessionId: z.string(),
+      questionId: z.string().describe('interaction id, or the tool callId of a question continued in the background'),
+      answers: z.array(z.object({ id: z.string(), selected: z.array(z.string()), custom: z.string().optional() })),
+    }),
+  }, tool('answer_question', async (args: { sessionId: string; questionId: string; answers: { id: string; selected: string[]; custom?: string }[] }) => {
+    owned(args.sessionId)
+    if (deps.broker.answerQuestion(args.sessionId, args.questionId, args.answers)) return { sessionId: args.sessionId, questionId: args.questionId, answered: true }
+    const agent = await host.agent(args.sessionId)
+    if (host.userQuestions.answer(agent, args.questionId, { answers: args.answers })) return { sessionId: args.sessionId, questionId: args.questionId, answered: true }
+    throw new ToolError(`no pending question ${args.questionId} in this session`)
+  }))
+
+  // ── goal mode and commands ────────────────────────────────────────────────
+  server.registerTool('goal', {
+    description: 'Goal mode: give a session an autonomous objective it keeps working on across rounds. '
+      + 'action get | set (objective, maxGoalRounds) | edit | pause | resume | complete | clear.',
+    inputSchema: z.object({
+      sessionId: z.string(),
+      action: z.enum(['get', 'set', 'edit', 'pause', 'resume', 'complete', 'clear']),
+      objective: z.string().min(1).optional(),
+      maxGoalRounds: z.number().int().min(1).optional(),
+    }),
+  }, tool('goal', async (args: { sessionId: string; action: string; objective?: string; maxGoalRounds?: number }) => {
+    const agent = await host.agent(owned(args.sessionId))
+    const goals = host.goals
+    const current = goals.get(agent) as (GoalRef & Record<string, unknown>) | undefined
+    const ref = (): GoalRef => {
+      if (current === undefined) throw new ToolError('this session has no goal; use action "set"')
+      return { id: current.id, revision: current.revision }
+    }
+    const limits = args.maxGoalRounds === undefined ? {} : { maxGoalRounds: args.maxGoalRounds }
+    switch (args.action) {
+      case 'get': return { sessionId: args.sessionId, goal: current ?? null }
+      case 'set': {
+        if (args.objective === undefined) throw new ToolError('set needs an objective')
+        goals.remoteExportCreate(agent, { objective: args.objective, ...limits })
+        return { sessionId: args.sessionId, goal: goals.get(agent) ?? null }
+      }
+      case 'edit': return { sessionId: args.sessionId, goal: goals.edit(agent, ref(), { ...(args.objective === undefined ? {} : { objective: args.objective }), ...limits }) }
+      case 'pause': return { sessionId: args.sessionId, goal: goals.pause(agent, ref()) }
+      case 'resume': return { sessionId: args.sessionId, goal: goals.resume(agent, ref()) }
+      case 'complete': return { sessionId: args.sessionId, goal: goals.complete(agent, ref()) }
+      default: goals.clear(agent, ref()); return { sessionId: args.sessionId, goal: null }
+    }
+  }))
+
+  server.registerTool('list_commands', {
+    description: 'List the DSH slash commands available in a session (e.g. compact).',
+    inputSchema: z.object({ sessionId: z.string() }),
+  }, tool('list_commands', async ({ sessionId }: { sessionId: string }) => {
+    const agent = await host.agent(owned(sessionId))
+    return { sessionId, commands: host.commands.list(agent).map(command => ({ name: `/${command.name}`, description: command.description })) }
+  }))
+
+  server.registerTool('run_command', {
+    description: 'Run a DSH slash command in an idle session (see list_commands), e.g. "/compact" to compress a long conversation\'s context or "/plan" for plan mode.',
+    inputSchema: z.object({ sessionId: z.string(), command: z.string().regex(/^\//, 'must start with /') }),
+  }, tool('run_command', async ({ sessionId, command }: { sessionId: string; command: string }) => {
+    const agent = await host.agent(owned(sessionId))
+    const execution = await host.commands.execute(agent, command, [], timeout(300))
+    if (execution === undefined) throw new ToolError(`not a command: ${command}`)
+    const result = execution.result as { kind?: unknown; text?: unknown } | undefined
+    if (result?.kind === 'error') throw new ToolError(`${command} failed: ${String(result.text ?? 'error')}`)
+    return { sessionId, command, result: execution.result }
+  }))
+
   return server
+}
+
+function transcriptText(content: readonly unknown[]): string {
+  return content
+    .map(part => (part !== null && typeof part === 'object' && (part as { type?: unknown }).type === 'text') ? String((part as { text?: unknown }).text ?? '') : '')
+    .join('\n')
+    .trim()
 }

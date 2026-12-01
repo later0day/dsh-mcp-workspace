@@ -1,0 +1,10 @@
+# dsh-mcp-workspace bundle patch — applied as a profile bundle layer after
+# @deepseek-ai/dsh-base and @deepseek-ai/dsh-web-app (which provide the
+# `webServer`, `workspaceRegistry` and `sessionController` services).
+#
+# The row carries NO endpoints: an operator enables workspaces through the
+# profile-local cordis.patch.yml config override keyed by this row's id, so
+# tokens (stored only as SHA-256 hashes) never travel with the package.
+- insert:
+    - id: mcp-workspace
+      name: dsh-mcp-workspace

@@ -30,6 +30,8 @@ export interface WorkspaceToolDeps {
   readonly defaultWaitSeconds: number
   readonly maxWaitSeconds: number
   readonly broker: InteractionBroker
+  /** Permission preset for MCP-created sessions when the client names none. */
+  readonly defaultPermission: string
   readonly log: (message: string) => void
 }
 
@@ -56,7 +58,7 @@ const modelSchema = z.object({
 })
 const sessionOptionsShape = {
   mode: z.string().optional().describe('agent mode (agent preset) for a NEW session: see project_info.modes; fixed after the first message'),
-  permission: z.string().optional().describe('permission preset: read-only | workspace-write | danger-full-access'),
+  permission: z.string().optional().describe('permission preset: read-only | workspace-write | danger-full-access (new sessions default to the endpoint\'s configured default)'),
   model: modelSchema.optional(),
   title: z.string().min(1).max(120).optional(),
 }
@@ -98,9 +100,9 @@ export function createWorkspaceServer(deps: WorkspaceToolDeps): McpServer {
       ...(options.mode === undefined ? {} : { agentPreset: options.mode }),
     })
     deps.broker.drive(sessionId)
-    await applyOptions(sessionId, options)
+    await applyOptions(sessionId, { ...options, permission: options.permission ?? deps.defaultPermission })
     deps.log(`created ${sessionId}${agentPreset ? ` mode=${agentPreset}` : ''}`)
-    return { sessionId, mode: agentPreset ?? null }
+    return { sessionId, mode: agentPreset ?? null, permission: options.permission ?? deps.defaultPermission }
   }
 
   const waitFor = async (sessionId: string, afterSeq: number | undefined, seconds: number) => {
@@ -187,7 +189,7 @@ export function createWorkspaceServer(deps: WorkspaceToolDeps): McpServer {
       archivedSessions: current.sessionIds.filter(id => archived.has(id)).length,
       modes: modes.presets.map(preset => ({ id: preset.id, default: preset.isDefault })),
       permissions: permissions?.options.map(option => option.value) ?? [],
-      defaultPermission: permissions?.defaultPreset ?? null,
+      defaultPermission: deps.defaultPermission,
       defaultModel: catalog.default,
     }
   }))

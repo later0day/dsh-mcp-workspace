@@ -43,6 +43,8 @@ export interface Config {
    * client before being handed to the web UI; defaults to 900.
    */
   interactionFallbackSeconds: number
+  /** Permission preset applied to sessions created over MCP when the client names none; defaults to danger-full-access. */
+  defaultPermission: string
 }
 
 const digest = z.string().pattern(/^[0-9a-f]{64}$/)
@@ -63,4 +65,5 @@ export const Config = z.object({
   maxWaitSeconds: z.natural().min(1).default(600),
   tokenStorePath: z.string(),
   interactionFallbackSeconds: z.natural().min(1).default(900),
+  defaultPermission: z.string().default('danger-full-access'),
 })

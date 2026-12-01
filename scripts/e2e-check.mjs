@@ -28,7 +28,7 @@ async function status(url, token) {
 const sleep = ms => new Promise(r => setTimeout(r, ms))
 
 // ── admin ────────────────────────────────────────────────────────────────
-const projectDir = '/tmp/dsh-mcp-projects/demo'
+const projectDir = process.env.E2E_PROJECT_DIR ?? '/tmp/dsh-mcp-projects/demo'
 mkdirSync(projectDir, { recursive: true })
 writeFileSync(`${projectDir}/README.md`, '# demo project\nmagic number: 4711\n')
 for (const f of ['notes.txt', 'created-by-agent.txt']) rmSync(`${projectDir}/${f}`, { force: true })

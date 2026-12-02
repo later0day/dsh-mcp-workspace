@@ -18,6 +18,7 @@
 import { randomUUID } from 'node:crypto'
 import { McpServer, type CallToolResult } from '@modelcontextprotocol/server'
 import { z } from 'zod'
+import { isMcpCallToolResult } from './extensions.ts'
 import { Host, ToolError } from './host.ts'
 import type { InteractionBroker } from './interaction.ts'
 import { listFiles, readFile } from './files.ts'
@@ -41,6 +42,7 @@ export function toolBody<T>(name: string, log: (message: string) => void, run: (
   return async (args: T): Promise<CallToolResult> => {
     try {
       const value = await run(args)
+      if (isMcpCallToolResult(value)) return value
       return { content: [{ type: 'text', text: JSON.stringify(value, null, 2) }], structuredContent: value as Record<string, unknown> }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)

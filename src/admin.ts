@@ -9,6 +9,7 @@ import { mkdir } from 'node:fs/promises'
 import { isAbsolute, relative, resolve } from 'node:path'
 import { McpServer } from '@modelcontextprotocol/server'
 import { z } from 'zod'
+import type { McpWorkspaceExtensionRegistry } from './extensions.ts'
 import { Host, ToolError } from './host.ts'
 import type { TokenStore } from './store.ts'
 import { defineProjectTools, SESSION_GUIDE, toolBody, type WorkspaceToolDeps } from './tools.ts'
@@ -19,6 +20,8 @@ export interface AdminToolDeps {
   readonly store: TokenStore
   /** Absolute directories new projects must live under; empty = anywhere. */
   readonly projectRoots: readonly string[]
+  /** Platform tools contributed by other DSH plugins. */
+  readonly extensions: McpWorkspaceExtensionRegistry
   /** Public origin used to print endpoint URLs, e.g. https://example.com. */
   readonly endpointBase: (workspaceId: string) => string
   /** Project-tool dependencies bound to one Workspace (for the projectId-routed tools). */
@@ -163,6 +166,23 @@ export function createAdminServer(deps: AdminToolDeps): McpServer {
   // against that Workspace so each call runs exactly the project endpoint's logic.
   const templates = new Map<string, { description: string; inputSchema: z.ZodObject<z.ZodRawShape> }>()
   defineProjectTools(deps.projectDeps(''), (name, config) => { templates.set(name, config) })
+
+  const reserved = new Set([
+    'list_projects', 'create_project', 'issue_project_token', 'list_project_tokens',
+    'rename_project', 'delete_project', 'revoke_project_token',
+    ...templates.keys(),
+  ])
+  for (const definition of deps.extensions.listPlatformTools()) {
+    if (reserved.has(definition.name)) {
+      throw new Error(`mcp-workspace: extension tool collides with built-in tool ${JSON.stringify(definition.name)}`)
+    }
+    reserved.add(definition.name)
+    server.registerTool(definition.name, {
+      description: definition.description,
+      inputSchema: definition.inputSchema,
+    }, toolBody(definition.name, deps.log, async args => await definition.handler(args)))
+  }
+
   for (const [name, config] of templates) {
     server.registerTool(name, {
       description: `${config.description} (Platform endpoint: projectId selects the project — see list_projects.)`,

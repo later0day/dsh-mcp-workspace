@@ -20,6 +20,7 @@ import { createMcpHandler } from '@modelcontextprotocol/server'
 import { toNodeHandler, type NodeIncomingMessageLike } from '@modelcontextprotocol/node'
 import { createAdminServer } from './admin.ts'
 import { Config } from './config.ts'
+import { McpWorkspaceExtensionRegistry } from './extensions.ts'
 import { Host, type HostContext } from './host.ts'
 import { InteractionBroker } from './interaction.ts'
 import { defaultStorePath, TokenStore } from './store.ts'
@@ -27,6 +28,10 @@ import { createWorkspaceServer } from './tools.ts'
 import type { WebServerLike } from './types.ts'
 
 export { Config } from './config.ts'
+export {
+  McpWorkspaceExtensionRegistry,
+  type McpPlatformToolDefinition,
+} from './extensions.ts'
 
 /** Loader plugin name. */
 export const name = 'dsh-mcp-workspace'
@@ -37,6 +42,7 @@ export const inject = ['webServer', 'workspaceRegistry', 'sessionController']
 interface PluginContext extends HostContext {
   webServer: WebServerLike
   effect(execute: () => () => void, label?: string): void
+  provide(name: string, value: unknown): () => void
   on(name: string, listener: (...args: any[]) => unknown, options?: boolean | { prepend?: boolean }): () => void
   logger?: (name: string) => { info(...args: unknown[]): void }
 }
@@ -70,6 +76,8 @@ function reject(res: ServerResponse, status: number, message: string): void {
 export function apply(ctx: PluginContext, config: Config): void {
   const logger = ctx.logger?.('mcp-workspace')
   const log = (message: string): void => { logger ? logger.info(message) : console.log(`[mcp-workspace] ${message}`) }
+  const extensions = new McpWorkspaceExtensionRegistry()
+  ctx.effect(() => ctx.provide('mcpWorkspaceExtensions', extensions), 'mcp-workspace: extension registry')
   const prefix = config.pathPrefix.replace(/\/+$/, '')
   const host = new Host(ctx)
   const storePath = config.tokenStorePath ?? defaultStorePath()
@@ -132,6 +140,7 @@ export function apply(ctx: PluginContext, config: Config): void {
           host,
           store,
           projectRoots: config.projectRoots,
+          extensions,
           endpointBase: workspaceId => `${origin.replace(/\/+$/, '')}${prefix}/${workspaceId}`,
           projectDeps,
           log: message => log(`[admin] ${message}`),

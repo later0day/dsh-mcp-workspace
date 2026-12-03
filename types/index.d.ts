@@ -6,7 +6,6 @@ export interface EndpointConfig {
   tokenSha256: string
   label?: string
 }
-
 export interface Config {
   endpoints: EndpointConfig[]
   adminTokenSha256?: string
@@ -34,6 +33,42 @@ export function isMcpCallToolResult(value: unknown): value is CallToolResult
 export class McpWorkspaceExtensionRegistry {
   registerPlatformTool(definition: McpPlatformToolDefinition): () => void
   listPlatformTools(): readonly McpPlatformToolDefinition[]
+}
+
+export interface RemoteProjectView {
+  readonly id: string
+  readonly title: string
+  readonly hostId: string
+  readonly remotePath: string
+  readonly kind: 'remote'
+  readonly connectionState: 'online' | 'offline' | 'revoked'
+  readonly createdAt: string
+}
+
+export interface RemoteReadFilePage {
+  readonly path: string
+  readonly fromLine: number
+  readonly toLine: number
+  readonly content: string
+  readonly hasMore: boolean
+  readonly size?: number
+}
+
+export interface RemoteFileEntry {
+  readonly path: string
+  readonly type: 'file' | 'dir'
+  readonly size?: number
+}
+
+export interface RemoteFilesBackend {
+  readonly view: RemoteProjectView
+  readFile(path: string, offset: number, maxLines: number): Promise<RemoteReadFilePage>
+  listFiles(path: string, depth: number, limit: number): Promise<{ entries: readonly RemoteFileEntry[]; truncated: boolean }>
+}
+
+export interface McpRemoteProjectsService {
+  listProjects(): Promise<readonly RemoteProjectView[]>
+  getBackend(projectId: string): Promise<RemoteFilesBackend | undefined>
 }
 
 export const name: 'dsh-mcp-workspace'

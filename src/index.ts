@@ -141,6 +141,7 @@ export function apply(ctx: PluginContext, config: Config): void {
           store,
           projectRoots: config.projectRoots,
           extensions,
+          remoteProjects: (ctx.get?.('mcpRemoteProjects') as import('./remotes.ts').McpRemoteProjectsService | undefined),
           endpointBase: workspaceId => `${origin.replace(/\/+$/, '')}${prefix}/${workspaceId}`,
           projectDeps,
           log: message => log(`[admin] ${message}`),

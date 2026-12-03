@@ -9,7 +9,9 @@ import { mkdir } from 'node:fs/promises'
 import { isAbsolute, relative, resolve } from 'node:path'
 import { McpServer } from '@modelcontextprotocol/server'
 import { z } from 'zod'
+import type { McpRemoteProjectsService } from './remotes.ts'
 import type { McpWorkspaceExtensionRegistry } from './extensions.ts'
+import { isMcpCallToolResult } from './extensions.ts'
 import { Host, ToolError } from './host.ts'
 import type { TokenStore } from './store.ts'
 import { defineProjectTools, SESSION_GUIDE, toolBody, type WorkspaceToolDeps } from './tools.ts'
@@ -22,6 +24,8 @@ export interface AdminToolDeps {
   readonly projectRoots: readonly string[]
   /** Platform tools contributed by other DSH plugins. */
   readonly extensions: McpWorkspaceExtensionRegistry
+  /** Remote projects contributed by other DSH plugins; undefined when none. */
+  readonly remoteProjects?: McpRemoteProjectsService
   /** Public origin used to print endpoint URLs, e.g. https://example.com. */
   readonly endpointBase: (workspaceId: string) => string
   /** Project-tool dependencies bound to one Workspace (for the projectId-routed tools). */
@@ -52,20 +56,22 @@ export function createAdminServer(deps: AdminToolDeps): McpServer {
   )
 
   server.registerTool('list_projects', {
-    description: 'List DSH projects (workspaces) with their directory, session count and MCP endpoint URL.',
+    description: 'List DSH projects: local workspaces with directory, session count and MCP endpoint URL, plus any '
+      + 'remote projects (kind "remote") with hostId, remotePath and connectionState.',
     inputSchema: z.object({}),
   }, tool('list_projects', async () => {
     const archived = new Set(host.workspaces.archivedSessionIds)
-    return {
-      projects: host.workspaces.list().map(workspace => ({
-        id: workspace.id,
-        title: workspace.title,
-        path: workspace.path,
-        sessions: workspace.sessionIds.filter(id => !archived.has(id)).length,
-        endpoint: deps.endpointBase(workspace.id),
-        tokens: store.list().filter(token => token.workspaceId === workspace.id).length,
-      })),
-    }
+    const local = host.workspaces.list().map(workspace => ({
+      id: workspace.id,
+      kind: 'local' as const,
+      title: workspace.title,
+      path: workspace.path,
+      sessions: workspace.sessionIds.filter(id => !archived.has(id)).length,
+      endpoint: deps.endpointBase(workspace.id),
+      tokens: store.list().filter(token => token.workspaceId === workspace.id).length,
+    }))
+    const remote = deps.remoteProjects === undefined ? [] : await deps.remoteProjects.listProjects()
+    return { projects: [...local, ...remote] }
   }))
 
   server.registerTool('create_project', {
@@ -164,8 +170,20 @@ export function createAdminServer(deps: AdminToolDeps): McpServer {
 
   // Every project tool, routed by projectId. The definitions are rebuilt per call
   // against that Workspace so each call runs exactly the project endpoint's logic.
+  // A projectId naming a remote project (from deps.remoteProjects) routes the
+  // file tools through its remote backend; session tools report the boundary.
   const templates = new Map<string, { description: string; inputSchema: z.ZodObject<z.ZodRawShape> }>()
   defineProjectTools(deps.projectDeps(''), (name, config) => { templates.set(name, config) })
+
+  const remoteBackend = async (projectId: string) => {
+    if (deps.remoteProjects === undefined) return undefined
+    return await deps.remoteProjects.getBackend(projectId)
+  }
+  const localOrRemote = async (projectId: string): Promise<'local' | 'remote' | 'unknown'> => {
+    if (host.workspaces.get(projectId) !== undefined) return 'local'
+    if (deps.remoteProjects !== undefined && await deps.remoteProjects.getBackend(projectId) !== undefined) return 'remote'
+    return 'unknown'
+  }
 
   const reserved = new Set([
     'list_projects', 'create_project', 'issue_project_token', 'list_project_tokens',
@@ -184,19 +202,55 @@ export function createAdminServer(deps: AdminToolDeps): McpServer {
   }
 
   for (const [name, config] of templates) {
+    // Remote-aware descriptions for the file tools.
+    const description = name === 'list_files' || name === 'read_file' || name === 'project_info'
+      ? `${config.description} (Platform endpoint: projectId selects the project — see list_projects. Remote projects '
+        + 'route through their host daemon; listing is flat, not sandboxed.)`
+      : `${config.description} (Platform endpoint: projectId selects the project — see list_projects. Remote projects '
+        + 'have no DSH sessions yet — use the host tools remote_exec / remote_read_file / remote_write_file.)`
     server.registerTool(name, {
-      description: `${config.description} (Platform endpoint: projectId selects the project — see list_projects.)`,
+      description,
       inputSchema: config.inputSchema.extend({ projectId: z.string().describe('project id from list_projects') }),
-    }, async (args: Record<string, unknown>) => {
+    }, toolBody(name, deps.log, async (args: Record<string, unknown>) => {
       const { projectId: rawProjectId, ...rest } = args
       const projectId = String(rawProjectId)
-      if (host.workspaces.get(projectId) === undefined) {
-        return { isError: true, content: [{ type: 'text', text: `unknown projectId ${projectId} (see list_projects)` }] }
+      const kind = await localOrRemote(projectId)
+      if (kind === 'remote' && (name === 'list_files' || name === 'read_file' || name === 'project_info')) {
+        const backend = await remoteBackend(projectId)
+        if (name === 'project_info') {
+          const view = backend!.view
+          return {
+            id: view.id, title: view.title, kind: 'remote',
+            hostId: view.hostId, path: view.remotePath, connectionState: view.connectionState,
+            createdAt: view.createdAt,
+            note: 'Remote project: files are listed/read through the host daemon; DSH sessions are not available here.',
+          }
+        }
+        try {
+          if (name === 'read_file') {
+            const path = String(rest.path ?? '')
+            const offset = rest.offset === undefined ? 0 : Number(rest.offset)
+            const maxLines = rest.maxLines === undefined ? 400 : Number(rest.maxLines)
+            return await backend!.readFile(path, offset, maxLines)
+          }
+          const path = rest.path === undefined ? '.' : String(rest.path)
+          const depth = rest.depth === undefined ? 2 : Number(rest.depth)
+          const limit = rest.limit === undefined ? 500 : Number(rest.limit)
+          return await backend!.listFiles(path, depth, limit)
+        } catch (error) {
+          return { error: error instanceof Error ? error.message : String(error) }
+        }
       }
-      let handler: ((input: unknown) => Promise<import('@modelcontextprotocol/server').CallToolResult>) | undefined
+      if (kind === 'remote') {
+        throw new ToolError('remote projects have no DSH sessions; use remote_exec / remote_read_file / remote_write_file with hostId')
+      }
+      if (kind === 'unknown') {
+        throw new ToolError(`unknown projectId ${projectId} (see list_projects)`)
+      }
+      let handler: ((input: unknown) => Promise<unknown>) | undefined
       defineProjectTools(deps.projectDeps(projectId), (candidate, _config, run) => { if (candidate === name) handler = run })
       return await handler!(rest)
-    })
+    }))
   }
 
   return server

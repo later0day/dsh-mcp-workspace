@@ -2,7 +2,7 @@
  * Structural views of the DSH host services this plugin calls. Declared
  * locally (not imported from the harness packages) so the plugin builds and
  * type-checks without linking a harness tree; each shape mirrors the
- * 0.2.3-alpha.3 source it names.
+ * 0.2.3-alpha.3 and 0.2.3-alpha.4 source API it names.
  * @module dsh-mcp-workspace/types
  */
 
@@ -115,6 +115,11 @@ export interface AgentLike {
   readonly model: { select(selection: ModelSelection): void }
 }
 
+/** packages/api/settings-controller/src/models.ts `ModelController` (alpha.4). */
+export interface ModelControllerLike {
+  catalog(): Promise<ModelCatalog>
+}
+
 /** packages/api/session-controller/src `SessionController` methods called in-process. */
 export interface SessionControllerLike {
   list(request: { cursor?: string }, signal: AbortSignal): Promise<{ items: readonly SessionSummary[] }>
@@ -147,7 +152,8 @@ export interface SessionControllerLike {
     maxMessages?: number
   }, signal: AbortSignal): Promise<{ records: readonly SessionRecord[]; hasMore: boolean; cursor: number }>
   projections(request: { sessionId: string }, signal: AbortSignal): Promise<{ kind: string; values: SessionProjectionValues } | null>
-  modelCatalog(): Promise<ModelCatalog>
+  /** Alpha.3 compatibility; alpha.4 moved this to `ModelController.catalog()`. */
+  modelCatalog?(): Promise<ModelCatalog>
   resolveAgent(sessionId: string): Promise<{ agent: AgentLike } | { error: { code?: string; message?: string } | string }>
 }
 

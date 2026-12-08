@@ -235,7 +235,7 @@ export function defineProjectTools(deps: WorkspaceToolDeps, register: RegisterTo
   }, tool('project_info', async () => {
     const current = host.workspace(workspaceId)
     const archived = new Set(host.workspaces.archivedSessionIds)
-    const catalog = await host.sessions.modelCatalog()
+    const catalog = await host.modelCatalog()
     const modes = await host.agentPresets.remoteExportList().catch(() => ({ presets: [] }))
     const permissions = (() => { try { return host.permissionPresets.catalog() } catch { return undefined } })()
     return {
@@ -256,7 +256,7 @@ export function defineProjectTools(deps: WorkspaceToolDeps, register: RegisterTo
     description: 'List models available for sessions (provider id, model id, reasoning efforts).',
     inputSchema: z.object({}),
   }, tool('list_models', async () => {
-    const catalog = await host.sessions.modelCatalog()
+    const catalog = await host.modelCatalog()
     return {
       default: catalog.default,
       providers: catalog.groups.map(group => ({

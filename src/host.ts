@@ -7,8 +7,8 @@
  */
 
 import type {
-  AgentLike, AgentPresetsLike, CommandsLike, GoalsLike, LlmLike, ModelSelection, PermissionPresetsLike,
-  SessionControllerLike, WorkspaceControllerLike, WorkspaceLike, WorkspaceRegistryLike,
+  AgentLike, AgentPresetsLike, CommandsLike, GoalsLike, LlmLike, ModelCatalog, ModelControllerLike, ModelSelection,
+  PermissionPresetsLike, SessionControllerLike, WorkspaceControllerLike, WorkspaceLike, WorkspaceRegistryLike,
 } from './types.ts'
 
 /** A user-facing refusal (scope, missing service, bad argument). */
@@ -44,6 +44,18 @@ export class Host {
   }
   private get llm(): LlmLike { return this.optional('llm', 'model selection') }
 
+  /**
+   * Read the deployment model catalog from alpha.4's models-domain service,
+   * falling back to alpha.3's Session controller method.
+   */
+  async modelCatalog(): Promise<ModelCatalog> {
+    const models = this.ctx.get?.('modelController') as ModelControllerLike | undefined
+    if (models !== undefined && models !== null) return models.catalog()
+    const legacy = this.sessions.modelCatalog
+    if (legacy !== undefined) return legacy.call(this.sessions)
+    throw new ToolError("model discovery is not available on this DSH profile (service 'modelController' missing)")
+  }
+
   /** The Workspace, or a refusal when it was deleted. */
   workspace(id: string): WorkspaceLike {
     const workspace = this.workspaces.get(id)
@@ -72,7 +84,7 @@ export class Host {
    * not save the host-wide default model (the web UI's choice stays intact).
    */
   async selectModel(sessionId: string, selection: ModelSelection): Promise<ModelSelection> {
-    const catalog = await this.sessions.modelCatalog()
+    const catalog = await this.modelCatalog()
     const model = catalog.groups.find(group => group.id === selection.provider)?.models.find(entry => entry.id === selection.model)
     if (model === undefined) throw new ToolError(`model ${selection.provider}/${selection.model} is not in the catalog (see list_models)`)
     if (selection.reasoningEffort !== undefined && !model.reasoning?.efforts.some(effort => effort.id === selection.reasoningEffort)) {

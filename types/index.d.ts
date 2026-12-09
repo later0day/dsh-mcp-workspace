@@ -40,6 +40,7 @@ export interface RemoteProjectView {
   readonly title: string
   readonly hostId: string
   readonly remotePath: string
+  readonly workspaceId: string
   readonly kind: 'remote'
   readonly connectionState: 'online' | 'offline' | 'revoked'
   readonly createdAt: string
@@ -69,6 +70,8 @@ export interface RemoteFilesBackend {
 export interface McpRemoteProjectsService {
   listProjects(): Promise<readonly RemoteProjectView[]>
   getBackend(projectId: string): Promise<RemoteFilesBackend | undefined>
+  renameProject(projectId: string, title: string): Promise<RemoteProjectView>
+  deleteProject(projectId: string): Promise<boolean>
 }
 
 export const name: 'dsh-mcp-workspace'

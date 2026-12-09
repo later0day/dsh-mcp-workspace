@@ -14,6 +14,8 @@ export interface RemoteProjectView {
   readonly title: string
   readonly hostId: string
   readonly remotePath: string
+  /** Native DSH Workspace used for this remote project's Sessions. */
+  readonly workspaceId: string
   readonly kind: 'remote'
   readonly connectionState: 'online' | 'offline' | 'revoked'
   readonly createdAt: string
@@ -48,6 +50,8 @@ export interface McpRemoteProjectsService {
   listProjects(): Promise<readonly RemoteProjectView[]>
   /** @returns the backend for a known remote project id, undefined otherwise. */
   getBackend(projectId: string): Promise<RemoteFilesBackend | undefined>
+  renameProject(projectId: string, title: string): Promise<RemoteProjectView>
+  deleteProject(projectId: string): Promise<boolean>
 }
 
 declare module '@deepseek-ai/cordis' {

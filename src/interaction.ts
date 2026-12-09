@@ -139,6 +139,10 @@ export class InteractionBroker {
         this.log(`${view(id).kind} ${id} for ${sessionId} unanswered over MCP for ${this.fallbackSeconds}s — handed to the web UI`)
         next().then(resolve, reject)
       }, this.fallbackSeconds * 1000)
+      if (signal?.aborted === true) {
+        aborted()
+        return
+      }
       signal?.addEventListener('abort', aborted, { once: true })
       this.parked.set(id, { view: view(id), settle: value => { done(); resolve(value as T) } })
       this.log(`${view(id).kind} ${id} parked for ${sessionId}`)
@@ -153,7 +157,7 @@ export class InteractionBroker {
 
   /** Resolve when an interaction gets parked for the session (or the signal aborts). */
   whenPending(sessionId: string, signal: AbortSignal): Promise<void> {
-    if (this.pending(sessionId).length > 0) return Promise.resolve()
+    if (this.pending(sessionId).length > 0 || signal.aborted) return Promise.resolve()
     return new Promise<void>((resolve) => {
       const watcher = (id: string) => { if (id === sessionId) finish() }
       const finish = () => { this.watchers.delete(watcher); signal.removeEventListener('abort', finish); resolve() }

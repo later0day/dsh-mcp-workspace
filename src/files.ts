@@ -20,7 +20,7 @@ export async function insideProject(root: string, path: string): Promise<string>
   let real: string
   try { real = await realpath(target) } catch { throw new ToolError(`no such file or directory: ${path}`) }
   const rel = relative(realRoot, real)
-  if (rel.startsWith('..') || isAbsolute(rel)) throw new ToolError(`path escapes the project directory: ${path}`)
+  if (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) throw new ToolError(`path escapes the project directory: ${path}`)
   return real
 }
 

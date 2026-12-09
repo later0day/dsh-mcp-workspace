@@ -130,14 +130,29 @@ export function defineProjectTools(deps: WorkspaceToolDeps, register: RegisterTo
       const modes = (await host.agentPresets.remoteExportList()).presets.map(preset => preset.id)
       if (!modes.includes(options.mode)) throw new ToolError(`unknown mode '${options.mode}' (one of: ${modes.join(', ')})`)
     }
+    const permission = options.permission ?? deps.defaultPermission
+    const permissions = host.permissionPresets.catalog().options.map(option => option.value)
+    if (!permissions.includes(permission)) throw new ToolError(`unknown permission preset '${permission}' (one of: ${permissions.join(', ')})`)
+    if (options.model !== undefined) {
+      const catalog = await host.modelCatalog()
+      const model = catalog.groups.find(group => group.id === options.model!.provider)?.models.find(entry => entry.id === options.model!.model)
+      if (model === undefined) throw new ToolError(`model ${options.model.provider}/${options.model.model} is not in the catalog (see list_models)`)
+      if (options.model.reasoningEffort !== undefined && !model.reasoning?.efforts.some(effort => effort.id === options.model!.reasoningEffort)) {
+        throw new ToolError(`model ${options.model.provider}/${options.model.model} does not support reasoning effort '${options.model.reasoningEffort}'`)
+      }
+    }
     const { sessionId, agentPreset } = await host.sessions.create({
       workspaceId,
       ...(options.mode === undefined ? {} : { agentPreset: options.mode }),
     })
+    try {
+      await applyOptions(sessionId, { ...options, permission })
+    } catch (error) {
+      throw new ToolError(`session ${sessionId} was created but configuration failed: ${error instanceof Error ? error.message : String(error)}`)
+    }
     deps.broker.drive(sessionId)
-    await applyOptions(sessionId, { ...options, permission: options.permission ?? deps.defaultPermission })
     deps.log(`created ${sessionId}${agentPreset ? ` mode=${agentPreset}` : ''}`)
-    return { sessionId, mode: agentPreset ?? null, permission: options.permission ?? deps.defaultPermission }
+    return { sessionId, mode: agentPreset ?? null, permission }
   }
 
   /** Whether the session's goal will get another automatic round. */

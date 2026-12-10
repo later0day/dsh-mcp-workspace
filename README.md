@@ -22,6 +22,7 @@ uses public DSH services in process, and changes no harness source.
 - Handle approvals, `ask_user` questions and plan reviews through MCP.
 - Use DSH goal mode, plan mode and slash commands such as `/compact`.
 - Read project files without giving the MCP controller a direct write API.
+- Integrate remote hosts and remote Workspaces through the optional `dsh-remote-hub` plugin.
 - Bearer-token authentication and per-project session isolation.
 
 ## Requirements
@@ -36,7 +37,7 @@ uses public DSH services in process, and changes no harness source.
 In **DSH → Plugins → Add plugin**, enter the exact public Git release:
 
 ```text
-github:later0day/dsh-mcp-workspace#v0.3.2
+github:later0day/dsh-mcp-workspace#v0.5.0
 ```
 
 Equivalent profile dependency:
@@ -44,7 +45,7 @@ Equivalent profile dependency:
 ```json
 {
   "dependencies": {
-    "dsh-mcp-workspace": "github:later0day/dsh-mcp-workspace#v0.3.2"
+    "dsh-mcp-workspace": "github:later0day/dsh-mcp-workspace#v0.5.0"
   }
 }
 ```
@@ -108,6 +109,41 @@ Then ask the external agent, for example:
 The platform endpoint includes project management and all project tools. Each
 project tool on this endpoint takes a required `projectId`, so an agent can
 create a project and use it immediately without reconnecting MCP.
+
+## Remote Workspaces
+
+`dsh-remote-hub` can extend the same `/mcp/_admin` endpoint without modifying
+DSH core or this plugin. It adds host enrollment, inventory, command/file/PTY,
+and remote-project tools. Install and configure the hub separately; only
+`dsh-remote-daemon` runs on each remote Linux or macOS machine.
+
+A remote project is returned by `list_projects` with `kind: "remote"`, a native
+DSH Workspace id, its host id and its remote path. Existing `project_info`,
+`list_files`, `read_file`, project-token and session tools continue to use that
+Workspace id. Standard-mode Session file and shell tools are routed over the
+host's outbound WSS connection; no project files are written into the local
+Workspace placeholder.
+
+Remote Sessions default to Standard mode when `mode` is omitted. Explicit PTC
+requests fail closed until a remote PTC runtime exists. `delete_project` performs
+the complete remote lifecycle operation: archive Sessions, revoke project
+tokens, unregister the native Workspace and remove only the local binding. It
+never deletes the remote directory or its files.
+
+The hub adds these platform tools:
+
+- enrollment/inventory: `create_host_enrollment`, `list_host_enrollments`,
+  `cancel_host_enrollment`, `list_hosts`, `get_host`, `revoke_host`;
+- operations: `remote_exec`, `remote_read_file`, `remote_write_file` and the
+  `remote_terminal_*` PTY tools;
+- projects: `create_remote_project` and `list_remote_projects`.
+
+See the `dsh-remote-hub` README for central configuration and the
+`dsh-remote-daemon` README for the current Linux/macOS installation procedure.
+When the Hub's `distributionDir` is configured, its documented one-command
+installer URL serves the checksum-verified package. For a private CA, trust the
+same CA during the initial `curl` and pass it with `--ca-file`; never substitute
+permanent `curl -k` or `NODE_TLS_REJECT_UNAUTHORIZED=0`.
 
 ## Endpoints and authentication
 
@@ -334,7 +370,7 @@ instead of disabling TLS verification in production.
 Upgrade the dependency to a newer exact tag, then reload/restart the profile:
 
 ```text
-github:later0day/dsh-mcp-workspace#v0.3.2
+github:later0day/dsh-mcp-workspace#v0.5.0
 ```
 
 To remove the plugin, disable/uninstall the bundle and remove its config row.

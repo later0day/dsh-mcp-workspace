@@ -19,6 +19,7 @@ MCP 连接创建项目、操作项目文件和管理长生命周期的 DSH 会�
 - 通过 MCP 回答审批、`ask_user` 问题和计划审阅。
 - 使用 goal mode、plan mode 和 `/compact` 等 DSH 命令。
 - 安全读取项目文件；写操作仍交给 DSH 会话执行并保留沙箱、审批和审计。
+- 通过可选的 `dsh-remote-hub` 插件接入远程主机和远程 Workspace。
 
 ## 环境要求
 
@@ -32,7 +33,7 @@ MCP 连接创建项目、操作项目文件和管理长生命周期的 DSH 会�
 在 **DSH → Plugins → Add plugin** 填写：
 
 ```text
-github:later0day/dsh-mcp-workspace#v0.3.2
+github:later0day/dsh-mcp-workspace#v0.5.0
 ```
 
 等价的 profile 依赖：
@@ -40,7 +41,7 @@ github:later0day/dsh-mcp-workspace#v0.3.2
 ```json
 {
   "dependencies": {
-    "dsh-mcp-workspace": "github:later0day/dsh-mcp-workspace#v0.3.2"
+    "dsh-mcp-workspace": "github:later0day/dsh-mcp-workspace#v0.5.0"
   }
 }
 ```
@@ -98,6 +99,36 @@ claude mcp add --transport http dsh \
 
 平台入口包含项目管理和所有项目工具。项目工具在平台入口多一个必填
 `projectId`，所以外部 agent 创建项目后无需重连 MCP，立即就能操作。
+
+## 远程 Workspace
+
+`dsh-remote-hub` 可以扩展同一个 `/mcp/_admin` 端点，无需修改 DSH 核心或
+本插件源码。它会增加主机注册、主机清单、命令/文件/PTY 和远程项目工具。
+Hub 需要单独安装配置；每台远程 Linux/macOS 机器只运行
+`dsh-remote-daemon`。
+
+`list_projects` 返回的远程项目包含 `kind: "remote"`、原生 DSH Workspace ID、
+主机 ID 和远程路径。现有 `project_info`、`list_files`、`read_file`、项目 Token
+及会话工具继续使用该 Workspace ID。Standard 模式会话的文件与 Shell 工具通过
+远程主机的出站 WSS 连接执行，不会把项目文件写入本地 Workspace 占位目录。
+
+远程会话未指定 `mode` 时默认使用 Standard；明确请求 PTC 会直接拒绝，直到远程
+PTC 运行时实现。`delete_project` 会完成远程项目生命周期清理：归档会话、吊销项目
+Token、取消原生 Workspace 登记，并只删除本地绑定；不会删除远程目录或项目文件。
+
+Hub 会增加以下平台工具：
+
+- 注册/清单：`create_host_enrollment`、`list_host_enrollments`、
+  `cancel_host_enrollment`、`list_hosts`、`get_host`、`revoke_host`；
+- 操作：`remote_exec`、`remote_read_file`、`remote_write_file` 和
+  `remote_terminal_*` PTY 工具；
+- 项目：`create_remote_project`、`list_remote_projects`。
+
+中心端配置见 `dsh-remote-hub` README；Linux/macOS 安装流程见
+`dsh-remote-daemon` README。配置 Hub 的 `distributionDir` 后，一键安装地址会分发
+经过校验的包。私有 CA 环境下，首次 `curl` 必须先信任同一个 CA，并把它通过
+`--ca-file` 传给安装器；不得用永久 `curl -k` 或 `NODE_TLS_REJECT_UNAUTHORIZED=0`
+替代证书校验。
 
 ## 地址与鉴权
 
@@ -309,7 +340,7 @@ handle /mcp/* {
 把依赖改为新的精确 tag，然后 reload/restart profile：
 
 ```text
-github:later0day/dsh-mcp-workspace#v0.3.2
+github:later0day/dsh-mcp-workspace#v0.5.0
 ```
 
 卸载时禁用/删除 bundle 和配置行。确认客户端都已吊销后，可选删除

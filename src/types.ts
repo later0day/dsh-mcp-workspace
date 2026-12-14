@@ -2,7 +2,7 @@
  * Structural views of the DSH host services this plugin calls. Declared
  * locally (not imported from the harness packages) so the plugin builds and
  * type-checks without linking a harness tree; each shape mirrors the
- * 0.2.3-alpha.3 and 0.2.3-alpha.4 source API it names.
+ * DSH 0.2.3 and 0.3.0 source API it names.
  * @module dsh-mcp-workspace/types
  */
 
@@ -84,7 +84,7 @@ export interface SessionSummary {
   readonly updatedAt: number
   readonly running: boolean
   readonly blank: boolean
-  readonly cwd: string
+  readonly cwd?: string
   readonly projections?: { readonly values?: SessionProjectionValues } | null
 }
 

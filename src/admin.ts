@@ -127,8 +127,10 @@ export function createAdminServer(deps: AdminToolDeps): McpServer {
   }, tool('create_project', async (args: { path: string; title?: string; createDirectory?: boolean; issueToken?: boolean }) => {
     if (!isAbsolute(args.path)) throw new ToolError('path must be absolute')
     const path = await canonicalProjectPath(args.path, deps.projectRoots, args.createDirectory === true)
-    const existed = host.workspaces.list().find(workspace => resolve(workspace.path) === path)
-    const workspace = await host.workspaces.create(path)
+    const matches = host.workspaces.list().filter(workspace => resolve(workspace.path) === path)
+    if (matches.length > 1) throw new ToolError('multiple workspaces use this directory; select a project by id')
+    const existed = matches[0]
+    const workspace = existed ?? await host.workspaces.create(path)
     if (args.title !== undefined && workspace.title !== args.title) await workspace.setTitle(args.title)
     const issued = args.issueToken !== true ? undefined : store.issue(workspace.id, args.title ?? workspace.title)
     deps.log(`project ${existed ? 'reused' : 'created'}: ${workspace.id} ${workspace.path}`)

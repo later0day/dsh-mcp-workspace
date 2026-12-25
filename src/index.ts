@@ -93,7 +93,8 @@ export function apply(ctx: PluginContext, config: Config): void {
   // a path configured before its Workspace was registered starts working later.
   const resolveId = (ref: string): string | undefined => {
     if (ctx.workspaceRegistry.get(ref) !== undefined) return ref
-    return ctx.workspaceRegistry.list().find(workspace => workspace.path === ref)?.id
+    const matches = ctx.workspaceRegistry.list().filter(workspace => workspace.path === ref)
+    return matches.length === 1 ? matches[0]?.id : undefined
   }
   const isAdmin = (token: Buffer): boolean => config.adminTokenSha256 !== undefined && matches(token, config.adminTokenSha256)
   const projectAllows = (workspaceId: string, token: Buffer): boolean =>

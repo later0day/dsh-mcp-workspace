@@ -27,7 +27,7 @@ uses public DSH services in process, and changes no harness source.
 
 ## Requirements
 
-- DSH `>=0.2.3-alpha.3 <0.3.0`
+- DSH `>=0.2.3-alpha.3 <0.4.0` or `0.4.0-alpha.1`
 - Node.js `^24.22.3 || >=26.13.1`
 - A DSH profile that provides `webServer`, `workspaceRegistry` and
   `sessionController` (the normal Web profile does)

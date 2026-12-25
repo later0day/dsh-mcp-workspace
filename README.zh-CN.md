@@ -23,7 +23,7 @@ MCP 连接创建项目、操作项目文件和管理长生命周期的 DSH 会�
 
 ## 环境要求
 
-- DSH `>=0.2.3-alpha.3 <0.3.0`
+- DSH `>=0.2.3-alpha.3 <0.4.0` 或 `0.4.0-alpha.1`
 - Node.js `^24.22.3 || >=26.13.1`
 - 提供 `webServer`、`workspaceRegistry` 和 `sessionController` 的 DSH profile
   （标准 Web profile 已包含）

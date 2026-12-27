@@ -23,7 +23,7 @@ MCP 连接创建项目、操作项目文件和管理长生命周期的 DSH 会�
 
 ## 环境要求
 
-- DSH `>=0.2.3-alpha.3 <0.4.0` 或 `0.4.0-alpha.1`
+- DSH `>=0.2.3-alpha.3 <0.4.0`、`0.4.0-alpha.1` 或 `0.4.0-alpha.2`
 - Node.js `^24.22.3 || >=26.13.1`
 - 提供 `webServer`、`workspaceRegistry` 和 `sessionController` 的 DSH profile
   （标准 Web profile 已包含）
@@ -33,7 +33,7 @@ MCP 连接创建项目、操作项目文件和管理长生命周期的 DSH 会�
 在 **DSH → Plugins → Add plugin** 填写：
 
 ```text
-github:later0day/dsh-mcp-workspace#v0.5.0
+github:later0day/dsh-mcp-workspace#v0.5.1
 ```
 
 等价的 profile 依赖：
@@ -41,7 +41,7 @@ github:later0day/dsh-mcp-workspace#v0.5.0
 ```json
 {
   "dependencies": {
-    "dsh-mcp-workspace": "github:later0day/dsh-mcp-workspace#v0.5.0"
+    "dsh-mcp-workspace": "github:later0day/dsh-mcp-workspace#v0.5.1"
   }
 }
 ```
@@ -115,6 +115,9 @@ Hub 需要单独安装配置；每台远程 Linux/macOS 机器只运行
 远程会话未指定 `mode` 时默认使用 Standard；明确请求 PTC 会直接拒绝，直到远程
 PTC 运行时实现。`delete_project` 会完成远程项目生命周期清理：归档会话、吊销项目
 Token、取消原生 Workspace 登记，并只删除本地绑定；不会删除远程目录或项目文件。
+
+Alpha.2 下，`delete_project` 会在移除环境之前保存 Workspace 路径。本地和远程
+项目删除成功后均能正常返回结果并记录日志，避免再次读取已失效的 `Workspace.path`。
 
 Hub 会增加以下平台工具：
 
@@ -340,7 +343,7 @@ handle /mcp/* {
 把依赖改为新的精确 tag，然后 reload/restart profile：
 
 ```text
-github:later0day/dsh-mcp-workspace#v0.5.0
+github:later0day/dsh-mcp-workspace#v0.5.1
 ```
 
 卸载时禁用/删除 bundle 和配置行。确认客户端都已吊销后，可选删除
@@ -348,6 +351,9 @@ github:later0day/dsh-mcp-workspace#v0.5.0
 Workspace 文件或 DSH 会话历史。
 
 ## 验证脚本
+
+- `tests/admin-delete.test.ts`：通过真实 MCP 传输层回归本地和远程删除后的路径失效、
+  Token 隔离、文件保留、运行中会话拒绝，以及删除失败后的归档回滚。
 
 - `scripts/e2e-check.mjs`：鉴权、隔离、模型/权限/模式、对话、计划/目标、审批/问题。
 - `scripts/e2e-extra.mjs`：文件、队列 edit/steer、goal 生命周期、项目 rename/delete、

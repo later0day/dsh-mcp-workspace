@@ -1,7 +1,7 @@
 {
   "name": "dsh-mcp-workspace",
   "description": "Expose each DSH Workspace as an MCP (Streamable HTTP) endpoint so external MCP clients can create, prompt and read that workspace's sessions",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "type": "module",
   "main": "lib/index.js",
   "exports": {

@@ -27,7 +27,7 @@ uses public DSH services in process, and changes no harness source.
 
 ## Requirements
 
-- DSH `>=0.2.3-alpha.3 <0.4.0` or `0.4.0-alpha.1`
+- DSH `>=0.2.3-alpha.3 <0.4.0`, `0.4.0-alpha.1` or `0.4.0-alpha.2`
 - Node.js `^24.22.3 || >=26.13.1`
 - A DSH profile that provides `webServer`, `workspaceRegistry` and
   `sessionController` (the normal Web profile does)
@@ -37,7 +37,7 @@ uses public DSH services in process, and changes no harness source.
 In **DSH → Plugins → Add plugin**, enter the exact public Git release:
 
 ```text
-github:later0day/dsh-mcp-workspace#v0.5.0
+github:later0day/dsh-mcp-workspace#v0.5.1
 ```
 
 Equivalent profile dependency:
@@ -45,7 +45,7 @@ Equivalent profile dependency:
 ```json
 {
   "dependencies": {
-    "dsh-mcp-workspace": "github:later0day/dsh-mcp-workspace#v0.5.0"
+    "dsh-mcp-workspace": "github:later0day/dsh-mcp-workspace#v0.5.1"
   }
 }
 ```
@@ -129,6 +129,10 @@ requests fail closed until a remote PTC runtime exists. `delete_project` perform
 the complete remote lifecycle operation: archive Sessions, revoke project
 tokens, unregister the native Workspace and remove only the local binding. It
 never deletes the remote directory or its files.
+
+On Alpha.2, `delete_project` snapshots the Workspace path before removing its
+environment. Local and remote deletion therefore return their successful result
+and audit log without reading an invalidated `Workspace.path` projection.
 
 The hub adds these platform tools:
 
@@ -370,7 +374,7 @@ instead of disabling TLS verification in production.
 Upgrade the dependency to a newer exact tag, then reload/restart the profile:
 
 ```text
-github:later0day/dsh-mcp-workspace#v0.5.0
+github:later0day/dsh-mcp-workspace#v0.5.1
 ```
 
 To remove the plugin, disable/uninstall the bundle and remove its config row.
@@ -379,6 +383,10 @@ after revoking clients. Removing the plugin does not delete Workspace files or
 DSH session history.
 
 ## Verification scripts
+
+- `tests/admin-delete.test.ts`: real MCP transport regressions for local and
+  remote deletion after the Workspace path becomes invalid, token isolation,
+  file preservation, active-session refusal and failed-deletion rollback.
 
 - `scripts/e2e-check.mjs`: authentication, token isolation, session modes,
   permissions, models, conversation, plan/goal, approvals, questions and guards.

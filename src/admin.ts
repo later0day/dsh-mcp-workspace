@@ -198,6 +198,8 @@ export function createAdminServer(deps: AdminToolDeps): McpServer {
   }, tool('delete_project', async (args: { projectId: string; stopRunning?: boolean; archiveSessions?: boolean }) => {
     const project = await resolveProject(args.projectId)
     const workspace = project.workspace
+    // Alpha.2 removes the environment backing this live projection on delete.
+    const path = workspace.path
     const ids = new Set(workspace.sessionIds)
     const archived = new Set(host.workspaces.archivedSessionIds)
     const { items } = await host.sessions.list({}, AbortSignal.timeout(30_000))
@@ -230,8 +232,8 @@ export function createAdminServer(deps: AdminToolDeps): McpServer {
     }
     const revoked = store.list().filter(token => token.workspaceId === project.workspaceId)
     for (const token of revoked) store.revoke(token.id)
-    deps.log(`project deleted: ${args.projectId} ${workspace.path} (archived ${String(archivedNow.length)}, revoked ${String(revoked.length)})`)
-    return { projectId: args.projectId, path: workspace.path, deleted, archivedSessions: archivedNow.length, revokedTokens: revoked.length, filesKept: true }
+    deps.log(`project deleted: ${args.projectId} ${path} (archived ${String(archivedNow.length)}, revoked ${String(revoked.length)})`)
+    return { projectId: args.projectId, path, deleted, archivedSessions: archivedNow.length, revokedTokens: revoked.length, filesKept: true }
   }))
 
   server.registerTool('revoke_project_token', {

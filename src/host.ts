@@ -63,6 +63,19 @@ export class Host {
     return workspace
   }
 
+  /** Resolve legacy paths or rc1 environments without hiding modern lookup errors. */
+  workspacePath(workspace: WorkspaceLike): string {
+    if (workspace.defaultEnvironmentId !== undefined) {
+      const environments = this.workspaces.environments
+      if (environments === undefined) {
+        throw new ToolError(`workspace ${workspace.id} has a default environment but environment registry is unavailable`)
+      }
+      return environments.mainDirectory(workspace.defaultEnvironmentId)
+    }
+    if (workspace.path !== undefined) return workspace.path
+    throw new ToolError(`workspace ${workspace.id} has no path or default environment`)
+  }
+
   /** Refuse a session id outside the Workspace. */
   owned(workspaceId: string, sessionId: string): string {
     if (!this.workspace(workspaceId).sessionIds.includes(sessionId)) {

@@ -342,7 +342,7 @@ export function defineProjectTools(deps: WorkspaceToolDeps, register: RegisterTo
       limit: z.number().int().min(1).max(2000).optional(),
     }),
   }, tool('list_files', async (args: { path?: string; depth?: number; limit?: number }) =>
-    ({ root: host.workspace(workspaceId).path, ...(await listFiles(host.workspace(workspaceId).path, args.path ?? '.', args.depth ?? 2, args.limit ?? 500)) })))
+    ({ root: host.workspacePath(host.workspace(workspaceId)), ...(await listFiles(host.workspacePath(host.workspace(workspaceId)), args.path ?? '.', args.depth ?? 2, args.limit ?? 500)) })))
 
   register('read_file', {
     description: 'Read a text file of this project by line range (read-only). Use offset to continue when hasMore is true.',
@@ -352,7 +352,7 @@ export function defineProjectTools(deps: WorkspaceToolDeps, register: RegisterTo
       maxLines: z.number().int().min(1).max(5000).optional().describe('default 400'),
     }),
   }, tool('read_file', async (args: { path: string; offset?: number; maxLines?: number }) =>
-    readFile(host.workspace(workspaceId).path, args.path, args.offset ?? 0, args.maxLines ?? 400, 1024 * 1024)))
+    readFile(host.workspacePath(host.workspace(workspaceId)), args.path, args.offset ?? 0, args.maxLines ?? 400, 1024 * 1024)))
 
   // ── session lifecycle ─────────────────────────────────────────────────────
   register('create_session', {

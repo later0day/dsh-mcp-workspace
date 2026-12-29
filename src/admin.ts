@@ -107,7 +107,7 @@ export function createAdminServer(deps: AdminToolDeps): McpServer {
         id: workspace.id,
         kind: 'local' as const,
         title: workspace.title,
-        path: workspace.path,
+        path: host.workspacePath(workspace),
         sessions: workspace.sessionIds.filter(id => !archived.has(id)).length,
         endpoint: deps.endpointBase(workspace.id),
         tokens: store.list().filter(token => token.workspaceId === workspace.id).length,
@@ -127,15 +127,16 @@ export function createAdminServer(deps: AdminToolDeps): McpServer {
   }, tool('create_project', async (args: { path: string; title?: string; createDirectory?: boolean; issueToken?: boolean }) => {
     if (!isAbsolute(args.path)) throw new ToolError('path must be absolute')
     const path = await canonicalProjectPath(args.path, deps.projectRoots, args.createDirectory === true)
-    const matches = host.workspaces.list().filter(workspace => resolve(workspace.path) === path)
+    const matches = host.workspaces.list().filter(workspace => resolve(host.workspacePath(workspace)) === path)
     if (matches.length > 1) throw new ToolError('multiple workspaces use this directory; select a project by id')
     const existed = matches[0]
     const workspace = existed ?? await host.workspaces.create(path)
     if (args.title !== undefined && workspace.title !== args.title) await workspace.setTitle(args.title)
     const issued = args.issueToken !== true ? undefined : store.issue(workspace.id, args.title ?? workspace.title)
-    deps.log(`project ${existed ? 'reused' : 'created'}: ${workspace.id} ${workspace.path}`)
+    const workspacePath = host.workspacePath(workspace)
+    deps.log(`project ${existed ? 'reused' : 'created'}: ${workspace.id} ${workspacePath}`)
     return {
-      project: { id: workspace.id, title: args.title ?? workspace.title, path: workspace.path, created: existed === undefined },
+      project: { id: workspace.id, title: args.title ?? workspace.title, path: workspacePath, created: existed === undefined },
       endpoint: deps.endpointBase(workspace.id),
       ...(issued ? { token: issued.token, tokenId: issued.record.id, note: 'store this token now; it is not shown again' } : {}),
     }
@@ -199,7 +200,7 @@ export function createAdminServer(deps: AdminToolDeps): McpServer {
     const project = await resolveProject(args.projectId)
     const workspace = project.workspace
     // Alpha.2 removes the environment backing this live projection on delete.
-    const path = workspace.path
+    const path = host.workspacePath(workspace)
     const ids = new Set(workspace.sessionIds)
     const archived = new Set(host.workspaces.archivedSessionIds)
     const { items } = await host.sessions.list({}, AbortSignal.timeout(30_000))

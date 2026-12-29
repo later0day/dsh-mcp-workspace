@@ -11,7 +11,9 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 /** packages/workspace/workspace/src/types.ts `Workspace` (fields used here). */
 export interface WorkspaceLike {
   readonly id: string
-  readonly path: string
+  /** Legacy shape; rc1 uses the default environment instead. */
+  readonly path?: string
+  readonly defaultEnvironmentId?: string
   readonly title: string
   readonly sessionIds: readonly string[]
   setTitle(title: string): Promise<void>
@@ -22,6 +24,7 @@ export interface WorkspaceRegistryLike {
   get(id: string): WorkspaceLike | undefined
   list(): readonly WorkspaceLike[]
   create(path: string, title?: string): Promise<WorkspaceLike>
+  readonly environments?: { mainDirectory(id: string): string }
   readonly archivedSessionIds: readonly string[]
   archiveSession(sessionId: string, options?: { stopActivity?: boolean }): Promise<void>
   unarchiveSession(sessionId: string): Promise<void>
